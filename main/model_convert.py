@@ -17,17 +17,17 @@ print(model_dict.keys())
     
 print(".................")
 
-Vgg_pretrined = torch.hub.load('pytorch/vision:v0.9.0', 'vgg16_bn', pretrained=True)
+# Load pre-trained VGG16 with batch normalization using current torchvision
+from torchvision.models import vgg16_bn, VGG16_BN_Weights
+Vgg_pretrined = vgg16_bn(weights=VGG16_BN_Weights.IMAGENET1K_V1)
 for name,parameters in Vgg_pretrined.named_parameters():
     print(name,':',parameters.size())
 
 model_dict = Vgg_pretrined.state_dict()
 print(model_dict.keys())
 
-#update
-model_path = "/home/eric/.cache/torch/hub/checkpoints/vgg16_bn-6c64b313.pth"
-
-dict = torch.load(model_path)
+#update - use the state dict directly
+dict = Vgg_pretrined.state_dict()
 
 dict['conv_layers.0.0.weight'] = dict.pop('features.0.weight')
 dict['conv_layers.0.0.bias'] = dict.pop('features.0.bias')
@@ -114,5 +114,9 @@ dict['layer7.0.bias'] = dict.pop('classifier.3.bias')
 dict['layer8.weight'] = dict.pop('classifier.6.weight')
 dict['layer8.bias'] = dict.pop('classifier.6.bias')
 
+# Remove any remaining keys that are not needed
+keys_to_remove = [k for k in dict.keys() if 'num_batches_tracked' in k or k.startswith('features.') or k.startswith('classifier.')]
+for key in keys_to_remove:
+    dict.pop(key, None)
 
 torch.save(dict, 'main/vgg16-modify.pth')

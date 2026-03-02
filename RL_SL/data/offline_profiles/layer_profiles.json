@@ -1,0 +1,191 @@
+[
+  {
+    "forward_time_ms": 0.20587455946952105,
+    "peak_memory_bytes": 26302464,
+    "param_size_bytes": 7680,
+    "flops": 86704128,
+    "activation_size": 3211264,
+    "layer_index": 0,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.3901328891515732,
+    "peak_memory_bytes": 51678720,
+    "param_size_bytes": 148224,
+    "flops": 1849688064,
+    "activation_size": 3211264,
+    "layer_index": 1,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.05592999514192343,
+    "peak_memory_bytes": 22478848,
+    "param_size_bytes": 0,
+    "flops": 0,
+    "activation_size": 802816,
+    "layer_index": 2,
+    "layer_type": "M"
+  },
+  {
+    "forward_time_ms": 0.22670289035886526,
+    "peak_memory_bytes": 19860992,
+    "param_size_bytes": 296448,
+    "flops": 924844032,
+    "activation_size": 1605632,
+    "layer_index": 3,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.28443848714232445,
+    "peak_memory_bytes": 26873344,
+    "param_size_bytes": 591360,
+    "flops": 1849688064,
+    "activation_size": 1605632,
+    "layer_index": 4,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.053636496886610985,
+    "peak_memory_bytes": 11239424,
+    "param_size_bytes": 0,
+    "flops": 0,
+    "activation_size": 401408,
+    "layer_index": 5,
+    "layer_type": "M"
+  },
+  {
+    "forward_time_ms": 0.22401800379157066,
+    "peak_memory_bytes": 11999232,
+    "param_size_bytes": 1182720,
+    "flops": 924844032,
+    "activation_size": 802816,
+    "layer_index": 6,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.2713055582717061,
+    "peak_memory_bytes": 17569792,
+    "param_size_bytes": 2362368,
+    "flops": 1849688064,
+    "activation_size": 802816,
+    "layer_index": 7,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.27137051802128553,
+    "peak_memory_bytes": 17569792,
+    "param_size_bytes": 2362368,
+    "flops": 1849688064,
+    "activation_size": 802816,
+    "layer_index": 8,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.052879564464092255,
+    "peak_memory_bytes": 5619712,
+    "param_size_bytes": 0,
+    "flops": 0,
+    "activation_size": 200704,
+    "layer_index": 9,
+    "layer_type": "M"
+  },
+  {
+    "forward_time_ms": 0.2367105334997177,
+    "peak_memory_bytes": 16100352,
+    "param_size_bytes": 4724736,
+    "flops": 924844032,
+    "activation_size": 401408,
+    "layer_index": 10,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.3376749809831381,
+    "peak_memory_bytes": 27339264,
+    "param_size_bytes": 9443328,
+    "flops": 1849688064,
+    "activation_size": 401408,
+    "layer_index": 11,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.3372675273567438,
+    "peak_memory_bytes": 27339264,
+    "param_size_bytes": 9443328,
+    "flops": 1849688064,
+    "activation_size": 401408,
+    "layer_index": 12,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.053402502089738846,
+    "peak_memory_bytes": 2809856,
+    "param_size_bytes": 0,
+    "flops": 0,
+    "activation_size": 100352,
+    "layer_index": 13,
+    "layer_type": "M"
+  },
+  {
+    "forward_time_ms": 0.23871089797466993,
+    "peak_memory_bytes": 23112704,
+    "param_size_bytes": 9443328,
+    "flops": 462422016,
+    "activation_size": 100352,
+    "layer_index": 14,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.23917865473777056,
+    "peak_memory_bytes": 23112704,
+    "param_size_bytes": 9443328,
+    "flops": 462422016,
+    "activation_size": 100352,
+    "layer_index": 15,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.23776956368237734,
+    "peak_memory_bytes": 23112704,
+    "param_size_bytes": 9443328,
+    "flops": 462422016,
+    "activation_size": 100352,
+    "layer_index": 16,
+    "layer_type": "C"
+  },
+  {
+    "forward_time_ms": 0.05288701504468918,
+    "peak_memory_bytes": 702464,
+    "param_size_bytes": 0,
+    "flops": 0,
+    "activation_size": 25088,
+    "layer_index": 17,
+    "layer_type": "M"
+  },
+  {
+    "forward_time_ms": 1.049565151333809,
+    "peak_memory_bytes": 419710976,
+    "param_size_bytes": 411058176,
+    "flops": 102760448,
+    "activation_size": 4096,
+    "layer_index": 18,
+    "layer_type": "D"
+  },
+  {
+    "forward_time_ms": 0.23588899057358503,
+    "peak_memory_bytes": 75694080,
+    "param_size_bytes": 67125248,
+    "flops": 16777216,
+    "activation_size": 4096,
+    "layer_index": 19,
+    "layer_type": "D"
+  },
+  {
+    "forward_time_ms": 0.13296399265527725,
+    "peak_memory_bytes": 24932352,
+    "param_size_bytes": 16388000,
+    "flops": 4096000,
+    "activation_size": 1000,
+    "layer_index": 20,
+    "layer_type": "D"
+  }
+]

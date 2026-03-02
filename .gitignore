@@ -1,4 +1,10 @@
+Split_Learning_linux/
 __pycache__/
-*.py[cod]
-*$py.class
-main/vgg16-modify.pth
+*.pyc
+*.pyo
+.DS_Store
+.vscode/
+*.egg-info/
+dist/
+build/
+*.pth

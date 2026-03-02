@@ -1,0 +1,289 @@
+"""
+model.py – PPO Actor-Critic with discrete (MultiDiscrete) action heads.
+
+Architecture
+------------
+Shared backbone  ──►  Actor head  ──►  4 sub-heads (Categorical logits):
+                                        • vertical split   (max_groups × N_VERT_WEIGHTS)
+                                        • horizontal split  (max_groups × max_chunks)
+                                        • hub selection     (1 × num_nodes)
+                                        • node assignment   (max_groups × max_chunks × num_nodes)
+                 ──►  Critic head ──►  scalar V(s)
+
+Each sub-head outputs *logits* for an independent Categorical distribution.
+Total log-prob = sum of per-decision log-probs; total entropy likewise.
+"""
+
+from typing import Tuple
+
+import torch
+import torch.nn as nn
+from torch.distributions import Categorical
+
+from config import (
+    NUM_NODES,
+    MAX_GROUPS,
+    MAX_CHUNKS,
+    N_VERT_WEIGHTS,
+    PPO_CLIP_EPS,
+)
+from action_space import ActionSpec, DEFAULT_SPEC
+from state_encoder import state_dim
+
+
+# ─────────────────────────────────────────────
+# Helper: MLP builder
+# ─────────────────────────────────────────────
+
+def mlp(sizes, activation=nn.ReLU, output_activation=nn.Identity):
+    """Build a multi-layer perceptron."""
+    layers = []
+    for i in range(len(sizes) - 1):
+        layers.append(nn.Linear(sizes[i], sizes[i + 1]))
+        act = activation if i < len(sizes) - 2 else output_activation
+        layers.append(act())
+    return nn.Sequential(*layers)
+
+
+# ─────────────────────────────────────────────
+# Discrete Actor (multi-head Categorical)
+# ─────────────────────────────────────────────
+
+class DiscreteActor(nn.Module):
+    """
+    Multi-head discrete actor.
+
+    Each sub-action is modelled as an independent Categorical distribution.
+    Sampling and evaluation are batched for efficiency using PyTorch's
+    built-in broadcasting (Categorical over the last dim).
+    """
+
+    def __init__(
+        self,
+        obs_dim: int,
+        spec: ActionSpec = DEFAULT_SPEC,
+        hidden_sizes: Tuple[int, ...] = (256, 256),
+    ):
+        super().__init__()
+        self.spec = spec
+        mg = spec.max_groups
+        mc = spec.max_chunks
+        nn_ = spec.num_nodes
+        nv = spec.vertical_nvec   # N_VERT_WEIGHTS
+
+        # Shared feature extractor
+        self.backbone = mlp([obs_dim] + list(hidden_sizes), activation=nn.ReLU)
+
+        # Sub-heads (logits)
+        self.head_vertical = nn.Linear(hidden_sizes[-1], mg * nv)
+        self.head_horizontal = nn.Linear(hidden_sizes[-1], mg * mc)
+        self.head_hub = nn.Linear(hidden_sizes[-1], nn_)           # 1 × num_nodes
+        self.head_assignment = nn.Linear(hidden_sizes[-1], mg * mc * nn_)
+
+        # Cached dims for reshape
+        self._mg = mg
+        self._mc = mc
+        self._nn = nn_
+        self._nv = nv
+
+    def _logits(self, obs: torch.Tensor):
+        """Compute logits for all four sub-heads."""
+        if obs.dim() == 1:
+            obs = obs.unsqueeze(0)
+        feat = self.backbone(obs)
+
+        v = self.head_vertical(feat).reshape(-1, self._mg, self._nv)
+        h = self.head_horizontal(feat).reshape(-1, self._mg, self._mc)
+        hub = self.head_hub(feat).reshape(-1, 1, self._nn)          # (batch, 1, num_nodes)
+        a = self.head_assignment(feat).reshape(-1, self._mg * self._mc, self._nn)
+        return v, h, hub, a
+
+    def sample(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Sample discrete actions.
+
+        Returns
+        -------
+        action : (batch, total_dim)  int64
+        log_prob : (batch,)  float32
+        """
+        v_logits, h_logits, hub_logits, a_logits = self._logits(obs)
+
+        v_dist = Categorical(logits=v_logits)
+        h_dist = Categorical(logits=h_logits)
+        hub_dist = Categorical(logits=hub_logits)
+        a_dist = Categorical(logits=a_logits)
+
+        v_act = v_dist.sample()       # (batch, mg)
+        h_act = h_dist.sample()       # (batch, mg)
+        hub_act = hub_dist.sample()   # (batch, 1)
+        a_act = a_dist.sample()       # (batch, mg*mc)
+
+        action = torch.cat([v_act, h_act, hub_act, a_act], dim=-1)
+
+        log_prob = (
+            v_dist.log_prob(v_act).sum(-1)
+            + h_dist.log_prob(h_act).sum(-1)
+            + hub_dist.log_prob(hub_act).sum(-1)
+            + a_dist.log_prob(a_act).sum(-1)
+        )
+        return action, log_prob
+
+    def greedy(self, obs: torch.Tensor) -> torch.Tensor:
+        """Deterministic (argmax) action."""
+        v_logits, h_logits, hub_logits, a_logits = self._logits(obs)
+        return torch.cat([
+            v_logits.argmax(-1),
+            h_logits.argmax(-1),
+            hub_logits.argmax(-1),
+            a_logits.argmax(-1),
+        ], dim=-1)
+
+    def evaluate_actions(
+        self, obs: torch.Tensor, actions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Re-evaluate log-prob and entropy for stored actions.
+
+        Parameters
+        ----------
+        obs : (batch, obs_dim)
+        actions : (batch, total_dim)  int or float (will be cast to long)
+
+        Returns
+        -------
+        log_prob : (batch,)
+        entropy  : (batch,)
+        """
+        v_logits, h_logits, hub_logits, a_logits = self._logits(obs)
+        mg = self._mg
+
+        v_act = actions[:, :mg].long()
+        h_act = actions[:, mg:2 * mg].long()
+        hub_act = actions[:, 2 * mg:2 * mg + 1].long()
+        a_act = actions[:, 2 * mg + 1:].long()
+
+        v_dist = Categorical(logits=v_logits)
+        h_dist = Categorical(logits=h_logits)
+        hub_dist = Categorical(logits=hub_logits)
+        a_dist = Categorical(logits=a_logits)
+
+        log_prob = (
+            v_dist.log_prob(v_act).sum(-1)
+            + h_dist.log_prob(h_act).sum(-1)
+            + hub_dist.log_prob(hub_act).sum(-1)
+            + a_dist.log_prob(a_act).sum(-1)
+        )
+        entropy = (
+            v_dist.entropy().sum(-1)
+            + h_dist.entropy().sum(-1)
+            + hub_dist.entropy().sum(-1)
+            + a_dist.entropy().sum(-1)
+        )
+        return log_prob, entropy
+
+
+# ─────────────────────────────────────────────
+# Critic (value function)
+# ─────────────────────────────────────────────
+
+class Critic(nn.Module):
+    """Simple MLP value network  V(s) → scalar."""
+
+    def __init__(
+        self,
+        obs_dim: int,
+        hidden_sizes: Tuple[int, ...] = (256, 256),
+    ):
+        super().__init__()
+        self.net = mlp(list([obs_dim] + list(hidden_sizes)) + [1])
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        return self.net(obs).squeeze(-1)
+
+
+# ─────────────────────────────────────────────
+# Combined Actor-Critic
+# ─────────────────────────────────────────────
+
+class ActorCritic(nn.Module):
+    """
+    PPO Actor-Critic with a multi-head discrete actor.
+
+    Usage::
+
+        ac = ActorCritic(obs_dim, spec)
+        obs_t = torch.as_tensor(obs, dtype=torch.float32)
+
+        # Sample action
+        action, log_prob, value = ac.act(obs_t)
+
+        # Evaluate (for PPO update)
+        log_prob, entropy, value = ac.evaluate(obs_batch, action_batch)
+    """
+
+    def __init__(
+        self,
+        obs_dim: int,
+        spec: ActionSpec = DEFAULT_SPEC,
+        hidden_sizes: Tuple[int, ...] = (256, 256),
+    ):
+        super().__init__()
+        self.actor = DiscreteActor(obs_dim, spec, hidden_sizes)
+        self.critic = Critic(obs_dim, hidden_sizes)
+
+    # ── Inference helpers ──
+
+    @torch.no_grad()
+    def act(
+        self, obs: torch.Tensor, deterministic: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Sample (or greedily pick) an action.
+
+        Returns
+        -------
+        action : int64 tensor
+        log_prob : float tensor
+        value : float tensor
+        """
+        if obs.dim() == 1:
+            obs = obs.unsqueeze(0)
+
+        if deterministic:
+            action = self.actor.greedy(obs)
+            log_prob, _ = self.actor.evaluate_actions(obs, action)
+        else:
+            action, log_prob = self.actor.sample(obs)
+
+        value = self.critic(obs)
+
+        return action.squeeze(0), log_prob.squeeze(0), value.squeeze(0)
+
+    def evaluate(
+        self, obs: torch.Tensor, action: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Re-evaluate actions for PPO loss computation.
+
+        Returns
+        -------
+        log_prob, entropy, value   – all of shape (batch,)
+        """
+        log_prob, entropy = self.actor.evaluate_actions(obs, action)
+        value = self.critic(obs)
+        return log_prob, entropy, value
+
+
+# ──────────────────────────────────────────────────
+# Quick smoke test
+# ──────────────────────────────────────────────────
+if __name__ == "__main__":
+    spec = ActionSpec(num_nodes=10, max_chunks=10)
+    obs_d = state_dim(10)
+    ac = ActorCritic(obs_d, spec)
+    dummy_obs = torch.randn(obs_d)
+    action, lp, val = ac.act(dummy_obs)
+    print(f"obs_dim={obs_d}  action_dim={action.shape[-1]}  "
+          f"log_prob={lp.item():.3f}  value={val.item():.3f}")
+    print(f"action dtype={action.dtype}  sample values={action[:12].tolist()}")
