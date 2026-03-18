@@ -11,7 +11,7 @@ Because every episode has exactly one decision, the discount factor γ
 should be set to 1.0 and GAE λ is irrelevant.
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import gymnasium as gym
 import numpy as np
@@ -29,16 +29,19 @@ from config import (
     MIN_DISTINCT_NODES,
     SINGLE_NODE_PENALTY,
     WORKER_DIVERSITY_PENALTY,
+    NODE_UTIL_BONUS,
+    VSPLIT_BONUS,
+    MAX_LAYERS_PER_NODE,
+    MEMORY_OVERLOAD_PENALTY,
+    MAX_NODES,
 )
-from action_space import ActionSpec, decode_action, compute_connectivity_penalty, DEFAULT_SPEC
-from reward import compute_reward_from_plan
-from state_encoder import encode_state, state_dim
+# Curriculum annealing defaults (overridden by train.py via env.connectivity_penalty_beta)
+from config import CONN_PENALTY_START as _CONN_PENALTY_START
+from action_space import ActionSpec, decode_action, compute_connectivity_penalty
+from reward import compute_reward
+from state_encoder import encode_state, state_dim, get_path_hub_info
 from profiling import (
     load_layer_profiles,
-    load_link_profiles,
-    load_node_profiles,
-    profile_nodes,
-    profile_links,
 )
 from utils import setup_logging
 
@@ -64,7 +67,7 @@ class SplitEnv(gym.Env):
     ``-alpha * estimated_latency``  (higher is better).
     """
 
-    metadata = {"render_modes": ["human"]}
+    metadata = {"render_modes": ["human"]} # No rendering implemented, but gym requires this field for compatibility. 
 
     def __init__(
         self,
@@ -79,31 +82,13 @@ class SplitEnv(gym.Env):
         network_id: Optional[int] = None,
     ):
         """
-        Parameters
-        ----------
-        num_nodes : int
-            Number of IoT nodes.
-        max_groups : int
-            Maximum vertical groups.
-        max_chunks : int
-            Maximum horizontal chunks per group.
-        alpha : float
-            Reward scaling factor.
-        use_offline_profiles : bool
-            If True, load pre-saved profiling data (you must have run
-            ``profiling.collect_and_save_all()`` first).  Otherwise
-            generate synthetic profiles at each reset.
-        seed : int, optional
-            Random seed.
-        network_id : int, optional
-            Index of the DiSNet network (0-3).  Encoded in the
-            observation so the agent can learn per-topology strategies.
+        network_id is encoded in the observation so the agent can learn
+        per-topology strategies (0-3 for DiSNet graphs).
         """
         super().__init__()
 
         self.num_nodes = num_nodes
         self.max_groups = max_groups
-        self.max_chunks = max_chunks
         self.alpha = alpha
         self.use_offline = use_offline_profiles
 
@@ -111,16 +96,30 @@ class SplitEnv(gym.Env):
         self._inject_node_profiles = inject_node_profiles
         self._inject_link_profiles = inject_link_profiles
         self._network_id = network_id
+        # Graph-level state (set by reset; used for path/hub-candidate features)
+        self._graph = None
+        self._src_node: int = 0
+        self._dst_node: int = 0
+        # Path/hub cache (set by reset; included in step() info for logging)
+        self._path_nodes: List[int] = []
+        self._hub_scores_norm: np.ndarray = np.array([], dtype=np.float32)
 
+        # ActionSpec uses MAX_CHUNKS and MAX_NODES (global ceilings) so one
+        # trained model works across all topology sizes.  At decode time,
+        # node IDs are clamped to the actual num_nodes range via % num_nodes.
+        # Using MAX_NODES here ensures hub/assignment heads always have the
+        # same shape regardless of which topology size is loaded first.
+        from config import MAX_NODES as _MAX_NODES
         self.spec_action = ActionSpec(
             num_layers=NUM_LAYERS,
             max_groups=max_groups,
-            max_chunks=max_chunks,
-            num_nodes=num_nodes,
+            max_chunks=MAX_CHUNKS,   # global ceiling
+            num_nodes=_MAX_NODES,    # global ceiling (not per-env num_nodes)
         )
 
-        # ── Spaces ──
-        obs_dim = state_dim(num_nodes, max_groups)
+        # ── Observation space: fixed size via aggregate statistics ──
+        # state_dim() is independent of node count (aggregate encoder).
+        obs_dim = state_dim(max_groups)
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
@@ -129,26 +128,25 @@ class SplitEnv(gym.Env):
             self.spec_action.multi_discrete_nvec
         )
 
-        # ── Profiling data (loaded once or regenerated) ──
+        # ── Layer profiles: built from MODEL_CFG + LAYER_FWD_MS in config.py ──
+        # No separate profiling step or JSON file is required.
         self.layer_profiles = None
         self.node_profiles = None
         self.link_profiles = None
 
         if self.use_offline:
-            try:
-                self.layer_profiles = load_layer_profiles()
-                logger.info("Loaded offline layer profiles (%d layers).",
-                            len(self.layer_profiles))
-            except FileNotFoundError:
-                logger.warning("Offline layer profiles not found – "
-                               "will generate synthetic data.")
-                self.use_offline = False
+            self.layer_profiles = load_layer_profiles()
+            logger.info("Loaded offline layer profiles (%d layers).",
+                        len(self.layer_profiles))
 
         # Seed
         if seed is not None:
             self._np_random = np.random.default_rng(seed)
         else:
             self._np_random = np.random.default_rng()
+
+        # Curriculum connectivity penalty — updated externally by train.py
+        self.connectivity_penalty_beta: float = _CONN_PENALTY_START
 
         # State cache
         self._current_obs: Optional[np.ndarray] = None
@@ -178,16 +176,26 @@ class SplitEnv(gym.Env):
         # ── Refresh node & link profiles ──
         # Always randomise load; optionally re-randomise topology
         self.node_profiles = self._sample_node_profiles()
-        if self._inject_link_profiles is not None:
-            # Injected (e.g. DiSNet graph) — fixed topology
-            self.link_profiles = self._inject_link_profiles
-        elif self.link_profiles is None or not self.use_offline:
-            self.link_profiles = self._sample_link_profiles()
-        else:
-            try:
-                self.link_profiles = load_link_profiles()
-            except FileNotFoundError:
-                self.link_profiles = self._sample_link_profiles()
+        if self._inject_link_profiles is None:
+            raise RuntimeError(
+                "No link profiles injected. Pass inject_link_profiles from "
+                "generate_profiles_from_disnet_graph()."
+            )
+        self.link_profiles = self._inject_link_profiles
+
+        # ── (Re-)build NetworkX graph for path/hub-candidate features ──
+        self._graph = self._build_nx_graph()
+        n = self.num_nodes
+        self._src_node = int(self._np_random.integers(0, n))
+        self._dst_node = int(self._np_random.integers(0, n))
+        if self._dst_node == self._src_node:
+            self._dst_node = (self._src_node + 1) % n
+
+        # Compute and cache path/hub info for this episode
+        self._path_nodes, self._hub_scores_norm = get_path_hub_info(
+            self.node_profiles, self.link_profiles,
+            graph=self._graph, src_node=self._src_node, dst_node=self._dst_node,
+        )
 
         # Layer profiles: use offline or synthetic
         if self.layer_profiles is None:
@@ -204,6 +212,9 @@ class SplitEnv(gym.Env):
             self.layer_profiles,
             max_groups=self.max_groups,
             network_id=self._network_id,
+            graph=self._graph,
+            src_node=self._src_node,
+            dst_node=self._dst_node,
         )
 
         return self._current_obs, {}
@@ -217,19 +228,24 @@ class SplitEnv(gym.Env):
         This is a **one-step episode** – always returns ``terminated=True``.
         """
         action = np.asarray(action, dtype=np.int64)
-        decoded = decode_action(action, self.spec_action,
+
+        # Build a decode-time spec with the actual node count so that hub
+        # and assignment IDs are clamped to the real topology range.
+        # (self.spec_action uses MAX_NODES for consistent checkpoint shapes.)
+        from dataclasses import replace as _dc_replace
+        decode_spec = _dc_replace(self.spec_action, num_nodes=self.num_nodes)
+        decoded = decode_action(action, decode_spec,
                                 adjacency=self._adjacency)
 
-        base_reward, latency = compute_reward_from_plan(
-            group_sizes=decoded["group_sizes"],
-            chunks=decoded["chunks"],
-            hub_node=decoded["hub_node"],
-            assignment=decoded["assignment"],
-            layer_profiles=self.layer_profiles,
-            node_profiles=self.node_profiles,
+        # Use the Jetson-Nano-calibrated LUT (same model as DiSNet/MODNN baselines)
+        from run_rl_live import measure_rl_plan_latency_ms
+        latency = measure_rl_plan_latency_ms(
+            plan=decoded,
             link_profiles=self.link_profiles,
-            alpha=self.alpha,
+            device="cpu",
+            node_profiles=self.node_profiles,
         )
+        base_reward = compute_reward(latency, self.alpha)
 
         # Shaped reward: penalise disconnected hub-worker assignments
         conn_penalty = 0.0
@@ -242,11 +258,12 @@ class SplitEnv(gym.Env):
                 self._adjacency,
             )
 
-        reward = base_reward - CONNECTIVITY_PENALTY_BETA * conn_penalty
+        reward = base_reward - self.connectivity_penalty_beta * conn_penalty
 
-        # Count distinct nodes used (for logging)
+        # Count distinct *compute* nodes (excludes hub if it does no work).
+        # Hub is a routing node; it may or may not participate in computation.
+        # We only count nodes actually assigned to a group chunk.
         used_nodes: set = set()
-        used_nodes.add(decoded["hub_node"])
         for g in range(len(decoded["group_sizes"])):
             if decoded["group_sizes"][g] == 0:
                 continue
@@ -257,9 +274,10 @@ class SplitEnv(gym.Env):
                 used_nodes.add(decoded["assignment"][g][c])
         num_distinct = len(used_nodes)
 
-        # Penalise single-node plans — force distribution
+        # Require hub + at least 1 worker; scale up to MIN_DISTINCT_NODES on larger nets
+        min_required = max(2, min(MIN_DISTINCT_NODES, self.num_nodes - 1))
         node_penalty = 0.0
-        if num_distinct < MIN_DISTINCT_NODES:
+        if num_distinct < min_required:
             node_penalty = SINGLE_NODE_PENALTY
         reward -= node_penalty
 
@@ -278,17 +296,61 @@ class SplitEnv(gym.Env):
                 diversity_penalty += WORKER_DIVERSITY_PENALTY
         reward -= diversity_penalty
 
+        # Group-size penalty: penalises any group that holds more layers than the
+        # topology-appropriate threshold.  Fires on each group independently —
+        # the agent can eliminate the penalty simply by using more groups, without
+        # needing to solve node-assignment balance simultaneously.
+        #
+        # Threshold = NUM_LAYERS / ceil(sqrt(num_nodes)):
+        #   N=3,4 → 10.5  → G=2 penalty-free  (each group ≤ 10.5 layers)
+        #   N=5–9 → 7.0   → G=3 penalty-free  (G=2 groups have 10.5 > 7 → penalised)
+        #   N=10  → 5.25  → G=4 penalty-free  (G=3 groups have 7.0 > 5.25 → penalised)
+        # Above the penalty-free floor, latency alone decides the optimal G.
+        import math
+        effective_threshold = NUM_LAYERS / math.ceil(math.sqrt(self.num_nodes))
+        memory_penalty = 0.0
+        for g_size in decoded["group_sizes"]:
+            if g_size == 0:
+                continue
+            excess = max(0, g_size - effective_threshold)
+            memory_penalty += (excess / NUM_LAYERS) * MEMORY_OVERLOAD_PENALTY
+        reward -= memory_penalty
+
+        # Bonus scales linearly with extra nodes used beyond min_required
+        extra_nodes = max(0, num_distinct - min_required)
+        max_extra   = max(1, self.num_nodes - min_required)
+        node_util_bonus = NODE_UTIL_BONUS * (extra_nodes / max_extra)
+        reward += node_util_bonus
+
+        # vsplit_bonus removed — topology-aware memory penalty now guides G directly.
+        # The dynamic threshold (NUM_LAYERS / ceil(sqrt(num_nodes))) penalises G
+        # below the topology-appropriate level, letting latency decide within the
+        # penalty-free range.
+        num_active_groups = sum(1 for gs in decoded["group_sizes"] if gs > 0)
+        vsplit_bonus = 0.0
+
         info = {
             "latency_ms": latency,
             "base_reward": base_reward,
             "conn_penalty": conn_penalty,
             "node_penalty": node_penalty,
             "diversity_penalty": diversity_penalty,
+            "memory_penalty": memory_penalty,
+            "node_util_bonus": node_util_bonus,
+            "vsplit_bonus": vsplit_bonus,
+            "num_active_groups": num_active_groups,
             "hub_node": decoded["hub_node"],
             "num_distinct_nodes": num_distinct,
+            "num_nodes": self.num_nodes,
+            "network_id": self._network_id,
             "group_sizes": decoded["group_sizes"],
             "chunks": decoded["chunks"],
             "assignment": decoded["assignment"],
+            # Path/hub diagnostic info (for training log)
+            "src_node": self._src_node,
+            "dst_node": self._dst_node,
+            "path_nodes": self._path_nodes,
+            "hub_scores_norm": self._hub_scores_norm,
         }
 
         # One-step episode → terminated
@@ -302,32 +364,29 @@ class SplitEnv(gym.Env):
     # ─────────────────────────────────────────
 
     def _sample_node_profiles(self):
-        """Generate node profiles with randomised current loads."""
-        if self._inject_node_profiles is not None:
-            # Use injected profiles (e.g. from DiSNet graph), copy to avoid mutation
-            import copy
-            nodes = copy.deepcopy(self._inject_node_profiles)
-        elif self.use_offline:
-            try:
-                nodes = load_node_profiles()
-            except FileNotFoundError:
-                nodes = profile_nodes(num_nodes=self.num_nodes)
-        else:
-            nodes = profile_nodes(num_nodes=self.num_nodes)
-
+        """Return node profiles with randomised current loads."""
+        if self._inject_node_profiles is None:
+            raise RuntimeError(
+                "No node profiles injected. Pass inject_node_profiles from "
+                "generate_profiles_from_disnet_graph()."
+            )
+        import copy
+        nodes = copy.deepcopy(self._inject_node_profiles)
         # Randomise load for diversity
         for n in nodes:
             n["current_load"] = float(self._np_random.uniform(0.0, 0.5))
         return nodes
 
-    def _sample_link_profiles(self):
-        """Generate synthetic link profiles."""
-        if self._inject_link_profiles is not None:
-            return self._inject_link_profiles
-        return profile_links(num_nodes=self.num_nodes, measure_real=False)
-
     def _synthetic_layer_profiles(self):
-        """Fallback: build layer profiles from MODEL_CFG constants."""
+        """
+        Fallback layer profiles used when ``use_offline_profiles=False``.
+
+        Only ``layer_type``, ``activation_size``, and ``flops`` matter here:
+        they feed ``encode_model_features()`` in the state encoder.
+        ``forward_time_ms`` is ignored by the LUT-based latency model in
+        ``run_rl_live.py`` (which reads ``LAYER_IOT_FWD_MS`` from config),
+        so the random placeholder times have no effect on reward.
+        """
         from config import MODEL_CFG
         profiles = []
         for idx, cfg in enumerate(MODEL_CFG):
@@ -340,6 +399,23 @@ class SplitEnv(gym.Env):
                 "activation_size": int(cfg[4]),
             })
         return profiles
+
+    def _build_nx_graph(self):
+        """Build a NetworkX graph from current node/link profiles."""
+        try:
+            import networkx as nx
+            G = nx.Graph()
+            n = self.num_nodes
+            for i, np_ in enumerate(self.node_profiles):
+                G.add_node(i, weight=np_.get("compute_capacity", 1.0))
+            bw = np.array(self.link_profiles["bandwidth"])
+            for i in range(min(n, bw.shape[0])):
+                for j in range(i + 1, min(n, bw.shape[1])):
+                    if bw[i][j] > BW_CONNECTED_THRESHOLD:
+                        G.add_edge(i, j, weight=float(bw[i][j]))
+            return G
+        except Exception:
+            return None
 
 
 # ──────────────────────────────────────────────────

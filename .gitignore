@@ -8,3 +8,12 @@ __pycache__/
 dist/
 build/
 *.pth
+
+# Logs
+*.log
+*.err
+*.out
+logs/
+
+# Experiment tracking
+wandb/

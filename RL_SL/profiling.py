@@ -1,16 +1,10 @@
 """
-profiling.py – Offline profiling utilities.
+profiling.py – Offline profiling utilities for the RL agent.
 
-Loads DiSNet network topologies from the existing pickle files
-(networks/network0.txt … network3.txt) and provides node/link/layer
-profiles for the RL agent and baseline comparison.
-
-Exports used by other modules:
-  - load_layer_profiles, load_node_profiles, load_link_profiles
-  - save_layer_profiles, save_node_profiles, save_link_profiles
-  - profile_nodes, profile_links, profile_all_layers
+Exports:
+  - save_layer_profiles, load_layer_profiles
+  - profile_all_layers
   - generate_profiles_from_disnet_graph
-  - load_disnet_network, get_all_disnet_networks, get_network_profiles
 """
 
 import time
@@ -25,12 +19,8 @@ import torch.nn as nn
 from config import (
     MODEL_CFG,
     NUM_LAYERS,
-    NUM_NODES,
     LAYER_PROFILE_PATH,
-    NODE_PROFILE_PATH,
-    LINK_PROFILE_PATH,
-    DEFAULT_COMP_POWERS,
-    DEFAULT_TRANS_POWERS,
+    LAYER_FWD_MS,
 )
 from utils import save_json, load_json, setup_logging
 
@@ -41,8 +31,6 @@ logger = setup_logging("profiling")
 # ═══════════════════════════════════════════════════
 _RL_SL_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _RL_SL_DIR.parent
-NETWORKS_DIR = _PROJECT_ROOT / "networks"
-LOGS_DIR = _PROJECT_ROOT / "logs" / "all_networks"
 
 
 # ═══════════════════════════════════════════════════
@@ -157,109 +145,50 @@ def profile_all_layers(
 
 
 # ═══════════════════════════════════════════════════
-# 2.  Node profiling (simulated compute / memory)
+# 2.  Save / Load helpers
 # ═══════════════════════════════════════════════════
 
-def profile_nodes(
-    comp_powers: Optional[List[float]] = None,
-    num_nodes: int = NUM_NODES,
-) -> List[Dict[str, Any]]:
-    """Build per-node capability profiles."""
-    if comp_powers is None:
-        comp_powers = DEFAULT_COMP_POWERS[:num_nodes]
+def build_layer_profiles() -> List[Dict]:
+    """
+    Build layer profiles directly from MODEL_CFG and LAYER_FWD_MS in config.py.
 
-    nodes = []
-    for nid in range(num_nodes):
-        nodes.append({
-            "node_id": nid,
-            "compute_capacity": float(comp_powers[nid % len(comp_powers)]),
-            "available_memory_mb": float(np.random.uniform(256, 2048)),
-            "current_load": float(np.random.uniform(0.0, 0.3)),
+    No separate profiling step or JSON file is required.  All fields
+    (layer_type, activation_size, flops) are read straight from MODEL_CFG;
+    forward_time_ms comes from the pre-measured CPU timings in LAYER_FWD_MS.
+    """
+    profiles = []
+    for idx, cfg in enumerate(MODEL_CFG):
+        profiles.append({
+            "layer_index":       idx,
+            "layer_type":        cfg[0],            # "C", "M", or "D"
+            "activation_size":   int(cfg[4]),       # output elements
+            "flops":             int(cfg[5]),       # multiply-accumulates
+            "forward_time_ms":   LAYER_FWD_MS[idx], # CPU timing (ms)
+            "peak_memory_bytes": 0,                 # not used by reward/encoder
+            "param_size_bytes":  0,                 # not used by reward/encoder
         })
-    return nodes
+    return profiles
 
-
-# ═══════════════════════════════════════════════════
-# 3.  Link profiling (bandwidth & latency)
-# ═══════════════════════════════════════════════════
-
-def profile_links(
-    num_nodes: int = NUM_NODES,
-    trans_powers: Optional[List[float]] = None,
-    measure_real: bool = False,
-) -> Dict[str, Any]:
-    """Build pairwise link profiles (bandwidth in MB/s, latency in ms)."""
-    if trans_powers is None:
-        trans_powers = DEFAULT_TRANS_POWERS[:num_nodes]
-
-    base_bw = 100.0
-    bandwidth = np.zeros((num_nodes, num_nodes))
-    latency = np.zeros((num_nodes, num_nodes))
-
-    for i in range(num_nodes):
-        for j in range(num_nodes):
-            if i == j:
-                bandwidth[i][j] = float("inf")
-                latency[i][j] = 0.0
-            else:
-                scale = min(trans_powers[i % len(trans_powers)],
-                            trans_powers[j % len(trans_powers)])
-                bandwidth[i][j] = base_bw * scale * np.random.uniform(0.8, 1.2)
-                latency[i][j] = np.random.uniform(0.5, 5.0)
-
-    return {
-        "bandwidth": bandwidth.tolist(),
-        "latency": latency.tolist(),
-    }
-
-
-# ═══════════════════════════════════════════════════
-# 4.  Save / Load helpers
-# ═══════════════════════════════════════════════════
 
 def save_layer_profiles(profiles: List[Dict], path: Path = LAYER_PROFILE_PATH) -> None:
     save_json(profiles, path)
 
 
 def load_layer_profiles(path: Path = LAYER_PROFILE_PATH) -> List[Dict]:
-    return load_json(path)
+    """
+    Return layer profiles.
 
-
-def save_node_profiles(profiles: List[Dict], path: Path = NODE_PROFILE_PATH) -> None:
-    save_json(profiles, path)
-
-
-def load_node_profiles(path: Path = NODE_PROFILE_PATH) -> List[Dict]:
-    return load_json(path)
-
-
-def save_link_profiles(profiles: Dict, path: Path = LINK_PROFILE_PATH) -> None:
-    save_json(profiles, path)
-
-
-def load_link_profiles(path: Path = LINK_PROFILE_PATH) -> Dict:
-    return load_json(path)
+    Builds them directly from MODEL_CFG + LAYER_FWD_MS in config.py —
+    no JSON file or separate profiling step needed.  If a JSON file
+    exists at *path* it is ignored; call save_layer_profiles() explicitly
+    if you want to persist a custom profiling run to disk.
+    """
+    return build_layer_profiles()
 
 
 # ═══════════════════════════════════════════════════
-# 5.  DiSNet graph import  (load existing networks)
+# 5.  DiSNet graph import
 # ═══════════════════════════════════════════════════
-
-def load_disnet_network(network_id: int) -> Any:
-    """
-    Load a DiSNet NetworkX graph from networks/network{id}.txt.
-
-    Returns the NetworkX graph object.
-    """
-    path = NETWORKS_DIR / f"network{network_id}.txt"
-    if not path.exists():
-        raise FileNotFoundError(f"DiSNet network not found: {path}")
-    with open(path, "rb") as f:
-        G = pickle.loads(f.read())
-    logger.info("Loaded DiSNet network %d: %d nodes, %d edges from %s",
-                network_id, G.number_of_nodes(), G.number_of_edges(), path)
-    return G
-
 
 def generate_profiles_from_disnet_graph(
     graph_path: str,
@@ -267,22 +196,11 @@ def generate_profiles_from_disnet_graph(
     comm_pace_factor: float = 1.0,
 ) -> Tuple[List[Dict], Dict]:
     """
-    Load a DiSNet NetworkX graph (pickle) and convert it to our profiling
-    format so the RL agent trains on the exact same network topology.
+    Load a pickled DiSNet NetworkX graph and convert to RL profiling format.
 
-    Parameters
-    ----------
-    graph_path : str or Path
-        Path to the pickled NetworkX graph file.
-    max_bandwidth_cap : float, optional
-        If set, cap all bandwidths (in Mbit/s) to this value.
-    comm_pace_factor : float, default 1.0
-        Multiply converted bandwidths by this factor.
-
-    Returns
-    -------
-    node_profiles : list[dict]
-    link_profiles : dict  with ``bandwidth`` (MB/s) and ``latency`` (ms).
+    Returns (node_profiles, link_profiles).  Bandwidth is converted from
+    Mbit/s → MB/s (divide by 8), optionally capped at max_bandwidth_cap.
+    Unconnected pairs get bw=0.01 MB/s, latency=50 ms.
     """
     with open(graph_path, "rb") as f:
         G = pickle.loads(f.read())
@@ -335,105 +253,28 @@ def generate_profiles_from_disnet_graph(
     return node_profiles, link_profiles
 
 
-def get_all_disnet_networks() -> Dict[int, Any]:
-    """
-    Load all available DiSNet networks (network0 … network3).
-
-    Returns dict mapping network_id → NetworkX graph.
-    """
-    networks = {}
-    for net_id in range(4):
-        path = NETWORKS_DIR / f"network{net_id}.txt"
-        if path.exists():
-            networks[net_id] = load_disnet_network(net_id)
-    return networks
-
-
-def get_network_profiles(
-    network_id: int,
-    max_bandwidth_cap: Optional[float] = None,
-    comm_pace_factor: float = 1.0,
-) -> Tuple[List[Dict], Dict]:
-    """
-    Convenience: load a DiSNet network by ID and return
-    (node_profiles, link_profiles).
-    """
-    path = NETWORKS_DIR / f"network{network_id}.txt"
-    return generate_profiles_from_disnet_graph(
-        str(path),
-        max_bandwidth_cap=max_bandwidth_cap,
-        comm_pace_factor=comm_pace_factor,
-    )
-
-
-# ═══════════════════════════════════════════════════
-# 6.  One-shot: collect everything & save
-# ═══════════════════════════════════════════════════
-
-def collect_and_save_all(
-    device: str = "cpu",
-    num_nodes: int = NUM_NODES,
-    measure_real_bw: bool = False,
-) -> None:
-    """Run full offline profiling and persist results."""
-    logger.info("=== Starting offline profiling ===")
-
-    dev = torch.device(device)
-    layer_profiles = profile_all_layers(device=dev)
-    save_layer_profiles(layer_profiles)
-
-    node_profiles = profile_nodes(num_nodes=num_nodes)
-    save_node_profiles(node_profiles)
-
-    link_profiles = profile_links(num_nodes=num_nodes, measure_real=measure_real_bw)
-    save_link_profiles(link_profiles)
-
-    logger.info("=== Offline profiling complete ===")
-
-
 # ──────────────────────────────────────────────────
 # CLI entry-point
 # ──────────────────────────────────────────────────
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Offline profiling for split-inference")
+    parser = argparse.ArgumentParser(description="Profile VGG-16 layers and save to disk")
     parser.add_argument("--device", type=str, default=None,
                         help="Profiling device (default: cuda if available, else cpu)")
-    parser.add_argument("--skip-layer-profile", action="store_true",
-                        help="Skip layer profiling (only print network info)")
     args = parser.parse_args()
 
-    # Auto-detect device
-    if args.device is None:
-        dev = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        dev = args.device
+    dev = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Profiling VGG-16 layers on {dev} …")
+    dev_t = torch.device(dev)
+    layer_profiles = profile_all_layers(device=dev_t)
+    save_layer_profiles(layer_profiles)
 
-    # Always show DiSNet networks
-    print("Loading DiSNet networks …")
-    nets = get_all_disnet_networks()
-    for nid, G in nets.items():
-        print(f"  Network {nid}: {G.number_of_nodes()} nodes, "
-              f"{G.number_of_edges()} edges")
-
-    # Profile and save fresh layer profiles
-    if not args.skip_layer_profile:
-        print(f"\nProfiling VGG-16 layers on {dev} …")
-        dev_t = torch.device(dev)
-        layer_profiles = profile_all_layers(device=dev_t)
-        save_layer_profiles(layer_profiles)
-
-        total_fwd = sum(lp["forward_time_ms"] for lp in layer_profiles)
-        total_params = sum(lp["param_size_bytes"] for lp in layer_profiles)
-        print(f"  Saved {len(layer_profiles)} layer profiles to {LAYER_PROFILE_PATH}")
-        print(f"  Total forward time: {total_fwd:.2f} ms")
-        print(f"  Total parameters: {total_params / 1e6:.1f} MB")
-        for lp in layer_profiles:
-            print(f"    Layer {lp['layer_index']:2d} ({lp['layer_type']}): "
-                  f"fwd={lp['forward_time_ms']:.3f}ms  "
-                  f"params={lp['param_size_bytes']/1e6:.2f}MB  "
-                  f"act={lp['activation_size']*4/1e6:.2f}MB")
-    else:
-        print("\nSkipping layer profiling (--skip-layer-profile).")
-        print(f"Using existing profiles from {LAYER_PROFILE_PATH}")
+    total_fwd = sum(lp["forward_time_ms"] for lp in layer_profiles)
+    print(f"  Saved {len(layer_profiles)} layer profiles to {LAYER_PROFILE_PATH}")
+    print(f"  Total forward time: {total_fwd:.2f} ms")
+    for lp in layer_profiles:
+        print(f"    Layer {lp['layer_index']:2d} ({lp['layer_type']}): "
+              f"fwd={lp['forward_time_ms']:.3f}ms  "
+              f"params={lp['param_size_bytes']/1e6:.2f}MB  "
+              f"act={lp['activation_size']*4/1e6:.2f}MB")

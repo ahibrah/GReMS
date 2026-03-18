@@ -1,12 +1,4 @@
-"""
-utils.py – Helper utilities for the RL split-inference optimizer.
-
-Provides:
-  • JSON read / write helpers
-  • Logging setup
-  • Seed-setting across libraries
-  • Miscellaneous profiling helpers
-"""
+"""utils.py – JSON helpers, logging setup, seed setting, and misc profiling utilities."""
 
 import json
 import logging
@@ -66,22 +58,7 @@ def setup_logging(
     level: int = logging.INFO,
     log_file: Optional[str] = None,
 ) -> logging.Logger:
-    """
-    Configure and return a logger.
-
-    Parameters
-    ----------
-    name : str
-        Logger name.
-    level : int
-        Logging level (default INFO).
-    log_file : str, optional
-        If provided, also log to this file inside LOG_DIR.
-
-    Returns
-    -------
-    logging.Logger
-    """
+    """Configure and return a named logger; optionally mirrors output to a file in LOG_DIR."""
     logger = logging.getLogger(name)
     logger.setLevel(level)
 
@@ -127,20 +104,12 @@ def set_seed(seed: int) -> None:
 # ──────────────────────────────────────────────────
 
 def compute_flops_from_cfg(layer_cfg: tuple) -> int:
-    """
-    Return the estimated FLOPs for a layer described by its config tuple.
-
-    The last element of the DiSNet config tuple is already the FLOPs count.
-    """
+    """Return the estimated FLOPs for a layer config tuple (last element)."""
     return int(layer_cfg[-1])
 
 
 def compute_activation_size(layer_cfg: tuple) -> int:
-    """
-    Return the activation tensor size (number of elements) for a layer.
-
-    The 5th element (index 4) in the DiSNet config tuple stores this.
-    """
+    """Return the activation tensor size (number of elements) for a layer config tuple (index 4)."""
     return int(layer_cfg[4])
 
 

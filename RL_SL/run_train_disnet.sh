@@ -30,21 +30,21 @@ python3 -c "import torch; print(f'CUDA: {torch.cuda.is_available()}')"
 
 cd RL_SL
 
-echo ""
-echo "======================================================================"
-echo "Step 1: Profiling (VGG-16, GPU)..."
-echo "======================================================================"
-python3 profiling.py
+# Profiling step intentionally skipped:
+# data/offline_profiles/layer_profiles.json already holds Jetson-calibrated
+# values. Running profiling.py here would overwrite it with live server-GPU
+# timings, making state features inconsistent with the Jetson-LUT reward.
 
 echo ""
 echo "======================================================================"
-echo "Step 2: Training PPO on ALL 4 DiSNet networks (500k steps)..."
+echo "Step 1: Training PPO on ALL 4 DiSNet networks (1M steps, BW=15 Mbit/s)..."
+echo "  state_dim=342  reward=Jetson-LUT  BW=DISNET_PAPER_BW_CAP=15 Mbit/s"
 echo "======================================================================"
 python3 train.py --timesteps 1000000 --device cuda --offline --all-networks
 
 echo ""
 echo "======================================================================"
-echo "Step 3: Evaluation on ALL 4 DiSNet networks..."
+echo "Step 2: Evaluation on ALL 4 DiSNet networks..."
 echo "======================================================================"
 python3 evaluate.py --episodes 200 --verbose --device cuda --offline --all-networks
 

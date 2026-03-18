@@ -1,427 +1,390 @@
 """
-run_disnet_live.py – Run DiSNet's actual inference on a given network and
-return measured latency (seconds).
+run_disnet_live.py – LUT-based latency estimator for the DiSNet algorithm.
 
-This gives an **apples-to-apples** comparison with the RL agent:
-  • Both use the same GPU for forward-time measurement
-  • Both use the same bandwidth model (capped at DISNET_BW_CAP)
-  • Both use the same VGG-16 model weights
+Mirrors run_DiSNet.py / opt_DiSNet() exactly:
+  - Per-group hub selection via determine_opt_neighbours()
+  - Proportional horizontal split via find_split_ratio()
+  - 4 vertical groups: layer_range [[0,4],[4,9],[9,14],[14,18]]
+  - Timing: spatial t×DPR accumulated, /DPR at end; FC raw/DPR; transfers /DPR
 
-The function replicates exactly what ``main/run_DiSNet.py`` does:
-  1. Load the network graph
-  2. Select path (input_node → output_node)
-  3. Determine optimal neighbourhoods for each group
-  4. Compute partition info (field-of-view overlaps)
-  5. Run ``opt_DiSNet()`` with real GPU inference per layer chunk
-  6. Sum per-group inference times + inter-group forward-transfer times
-  7. Return total latency in seconds
-
-Module-import isolation
------------------------
-DiSNet's codebase uses ``import utils`` / ``import configurations`` etc.
-which clash with RL_SL's own ``utils.py``.  We handle this by temporarily
-saving conflicting entries from ``sys.modules``, importing DiSNet modules,
-then restoring the originals.  The returned function/class objects keep
-alive references to their own module globals, so they keep working after
-the modules are removed from ``sys.modules``.
+Module isolation: DiSNet root shares module names (utils, configurations, …)
+with RL_SL — handled by temporarily swapping sys.modules on import.
 """
 
-import importlib
 import logging
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
-import torch
+from config import (
+    DEVICE_PACE_RATE,
+    IOT_REF_WEIGHT,
+    LAYER_IOT_FWD_MS,
+    LAYER_SPATIAL_OUT,
+    MODEL_CFG,
+)
 
-# ── Paths ──
-_THIS_DIR = Path(__file__).resolve().parent
-_PROJECT_ROOT = _THIS_DIR.parent
-_MAIN_DIR = _PROJECT_ROOT / "main"
+# ── Project paths ──────────────────────────────────────────────────────────────────
+_RL_SL_DIR    = Path(__file__).resolve().parent   # …/DiSNet/RL_SL/
+_PROJECT_ROOT = _RL_SL_DIR.parent                 # …/DiSNet/
+
+# Kernel size per VGG-16 layer: 3=conv3×3, 2=maxpool2×2, 0=FC
+_KERNER_SIZE = [3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 2, 2, 2, 0, 0, 0]
 
 logger = logging.getLogger("disnet_live")
 if not logger.handlers:
     _h = logging.StreamHandler()
-    _h.setFormatter(logging.Formatter("%(name)s  %(levelname)s  %(message)s"))
+    _h.setFormatter(logging.Formatter("%(name)s %(levelname)s  %(message)s"))
     logger.addHandler(_h)
     logger.setLevel(logging.INFO)
 
+# ── Module names that clash between DiSNet root and RL_SL ─────────────────
+_CONFLICT_NAMES = [
+    "utils", "configurations", "network", "inference",
+    "field_vgg", "field_DiSNet", "models", "models.model_vgg16",
+]
 
-# ──────────────────────────────────────────────────
-# Isolated DiSNet imports
-# ──────────────────────────────────────────────────
-# We cache the imported objects so we only do the sys.modules dance once.
-_DISNET_MODULES: Optional[Dict] = None
+_DISNET_MODS: Optional[Dict] = None   # cached after first import
 
 
-def _import_disnet_ecosystem() -> Dict:
-    """
-    Import DiSNet's core modules from the project root, avoiding name
-    collisions with RL_SL's own ``utils.py``.
+def _import_disnet() -> Dict:
+    """Import DiSNet modules without polluting RL_SL's namespace (cached)."""
+    global _DISNET_MODS
+    if _DISNET_MODS is not None:
+        return _DISNET_MODS
 
-    Returns a dict of callables / modules we need.
-    """
-    global _DISNET_MODULES
-    if _DISNET_MODULES is not None:
-        return _DISNET_MODULES
-
-    # Module names that DiSNet uses and that may collide with RL_SL
-    conflict_names = [
-        "utils", "configurations", "network", "inference",
-        "field_vgg", "field_DiSNet", "models", "models.model_vgg16",
-    ]
-
-    # 1. Save and remove conflicting entries from sys.modules
-    saved = {}
-    for name in conflict_names:
-        if name in sys.modules:
-            saved[name] = sys.modules.pop(name)
-
-    # 2. Prepend DiSNet paths so its imports resolve correctly
-    added_paths = []
-    for p in (_MAIN_DIR, _PROJECT_ROOT):
-        ps = str(p)
-        if ps not in sys.path:
-            sys.path.insert(0, ps)
-            added_paths.append(ps)
-
+    saved = {n: sys.modules.pop(n) for n in _CONFLICT_NAMES if n in sys.modules}
+    added = []
+    for p in (str(_PROJECT_ROOT / "main"), str(_PROJECT_ROOT)):
+        if p not in sys.path:
+            sys.path.insert(0, p); added.append(p)
     try:
-        # 3. Import DiSNet modules (order matters: configurations first)
-        import configurations as disnet_cfg          # noqa: F811
-        import utils as disnet_utils                 # noqa: F811
-        from network import (                        # noqa: F811
-            read_graph,
-            select_path,
-            determine_opt_neighbours,
-        )
-        from inference import (                      # noqa: F811
-            opt_DiSNet,
-            create_partition_input,
-        )
-        from models.model_vgg16 import VGG16         # noqa: F811
-
-        _DISNET_MODULES = {
-            "configurations": disnet_cfg,
-            "disnet_utils": disnet_utils,
-            "read_graph": read_graph,
+        import configurations as _cfg
+        import utils as _utils
+        from network import read_graph, select_path, determine_opt_neighbours
+        from inference import get_partiton_info_DiSNet
+        _DISNET_MODS = {
+            "cfg": _cfg, "read_graph": read_graph,
             "select_path": select_path,
             "determine_opt_neighbours": determine_opt_neighbours,
-            "opt_DiSNet": opt_DiSNet,
-            "create_partition_input": create_partition_input,
-            "VGG16": VGG16,
+            "get_partiton_info_DiSNet": get_partiton_info_DiSNet,
+            "find_split_ratio": _utils.find_split_ratio,
+            "select_subset":    _utils.select_subset,
+            "cap_trans_rate":   _utils.cap_trans_rate,
         }
-
     finally:
-        # 4. Remove DiSNet modules from sys.modules so they don't pollute
         for name in list(sys.modules):
-            if name in conflict_names or name.startswith("field_"):
-                if name not in saved:
-                    sys.modules.pop(name, None)
+            if (name in _CONFLICT_NAMES or name.startswith("field_")) and name not in saved:
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)
+        for p in added:
+            try: sys.path.remove(p)
+            except ValueError: pass
 
-        # 5. Restore originals
-        for name, mod in saved.items():
-            sys.modules[name] = mod
-
-        # 6. Clean up sys.path
-        for ps in added_paths:
-            try:
-                sys.path.remove(ps)
-            except ValueError:
-                pass
-
-    return _DISNET_MODULES
+    return _DISNET_MODS
 
 
-# ──────────────────────────────────────────────────
-# Main runner
-# ──────────────────────────────────────────────────
+# Safe max_par_partitions per node count (from configurations.py comments).
+_MAX_PAR_TABLE = {
+    2:  [2, 2, 2, 2],  3:  [3, 3, 2, 2],  4:  [3, 3, 3, 3],
+    5:  [4, 3, 3, 3],  6:  [4, 4, 3, 3],  7:  [5, 4, 3, 3],
+    8:  [5, 4, 4, 3],  9:  [5, 5, 4, 3],  10: [6, 5, 4, 3],
+    11: [6, 6, 4, 3],  12: [7, 7, 4, 3],
+}
 
-def run_disnet_on_network(
-    network_id: int = 0,
-    max_bandwidth: float = 15.0,
-    num_runs: int = 1,
-    input_node: int = 8,
-    output_node: int = 4,
-    energy_sensitivity: float = 0.5,
-    device: str = "cpu",
-) -> Dict:
-    """
-    Run DiSNet's full inference pipeline on a given network and return
-    measured latency.
 
-    Parameters
-    ----------
-    network_id : int
-        Which network graph to load (0-3).
-    max_bandwidth : float
-        Bandwidth cap in Mbit/s (default 15, matching DISNET_BW_CAP).
-    num_runs : int
-        Number of inference runs to average.
-    input_node, output_node : int
-        Source and destination nodes in the mesh graph.
-    energy_sensitivity : float
-        DiSNet's energy-performance trade-off parameter.
-    device : str
-        "cpu" or "cuda:0".
+def _max_par_for(n_nodes: int, cfg) -> List[int]:
+    """Return safe max_par_partitions for a graph with n_nodes nodes."""
+    if n_nodes in _MAX_PAR_TABLE:
+        return list(_MAX_PAR_TABLE[n_nodes])
+    return list(cfg.max_par_partitions)
 
-    Returns
-    -------
-    dict with "latency_s", "latency_ms", "path", "devices", etc.
-    """
-    from torchvision import transforms
-    from PIL import Image
 
-    dm = _import_disnet_ecosystem()
-    disnet_cfg   = dm["configurations"]
-    disnet_utils = dm["disnet_utils"]
-    read_graph   = dm["read_graph"]
-    select_path  = dm["select_path"]
-    determine_opt_neighbours = dm["determine_opt_neighbours"]
-    opt_DiSNet          = dm["opt_DiSNet"]
-    create_partition_input = dm["create_partition_input"]
-    VGG16               = dm["VGG16"]
+def _build_plan(G, max_par: List[int], max_bw: float,
+                src: int, dst: int, energy: float) -> Dict:
+    """Select path + per-group hub/split-ratio. Mirrors run_DiSNet.py loop."""
+    dm = _import_disnet()
 
-    find_split_ratio   = disnet_utils.find_split_ratio
-    select_subset      = disnet_utils.select_subset
-    cap_trans_rate     = disnet_utils.cap_trans_rate
-    trans_time_forward = disnet_utils.trans_time_forward
+    selected_path  = dm["select_path"](G, src, dst, energy)
+    cur_pos, split_ratio, devices = 0, [], []
+    trans_rate_fwd, par_trans_rate, execution_path = [], [], []
 
-    # ── Load model ──
-    model = VGG16()
-    model_dict = model.state_dict()
-    weights_path = _MAIN_DIR / "vgg16-modify.pth"
-    model_dict.update(
-        torch.load(str(weights_path), map_location=device, weights_only=True)
-    )
-    model.load_state_dict(model_dict)
-    model.eval()
+    for max_n in max_par:
+        hub = dm["determine_opt_neighbours"](G, selected_path, max_n, cur_pos, energy)
+        execution_path.append(hub)
+        cur_pos = selected_path.index(hub)
 
-    # ── Load input image ──
-    input_path = _PROJECT_ROOT / "input" / "dog.jpg"
-    if input_path.exists():
-        input_image = Image.open(str(input_path))
-        preprocess = transforms.Compose([
-            transforms.Resize(256),
-            transforms.CenterCrop(224),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                                 std=[0.229, 0.224, 0.225]),
-        ])
-        input_batch = preprocess(input_image).unsqueeze(0)
-    else:
-        input_batch = torch.randn(1, 3, 224, 224)
+        neighbours = [[nb, G.nodes[nb]["weight"], G[hub][nb]["weight"]]
+                      for nb in G.neighbors(hub)]
+        nxt = (selected_path[cur_pos - 1] if cur_pos >= len(selected_path) - 1
+               else selected_path[cur_pos + 1])
+        neighbours.append([hub, G.nodes[hub]["weight"], G[hub][nxt]["weight"]])
+        trans_rate_fwd.append(G[hub][nxt]["weight"])
 
-    if device != "cpu" and torch.cuda.is_available():
-        input_batch = input_batch.to(device)
-        model.to(device)
+        src_nb = neighbours if len(neighbours) < max_n else dm["select_subset"](neighbours, max_n)
+        h_split, dev, throughput = dm["find_split_ratio"](src_nb)
+        split_ratio.append(h_split); par_trans_rate.append(throughput); devices.append(dev)
+        logger.debug("plan grp %d: hub=%d nxt=%d workers=%d split=%s bw=%.2f",
+                     len(execution_path)-1, hub, nxt, len(dev),
+                     [round(r, 3) for r in h_split], throughput)
 
-    # ── Load network graph ──
-    old_cwd = os.getcwd()
-    os.chdir(str(_PROJECT_ROOT))
-    try:
-        G = read_graph(network_id)
-    finally:
-        os.chdir(old_cwd)
+    trans_rate_fwd = dm["cap_trans_rate"](max_bw, trans_rate_fwd)
+    par_trans_rate = dm["cap_trans_rate"](max_bw, par_trans_rate)
 
-    max_par_partitions = disnet_cfg.max_par_partitions   # [6,5,4,3]
-    device_pace_rate   = disnet_cfg.DEVICE_PACE_RATE     # 10
+    return {"selected_path": selected_path, "execution_path": execution_path,
+            "split_ratio": split_ratio, "devices": devices,
+            "trans_rate_fwd": trans_rate_fwd, "par_trans_rate": par_trans_rate}
 
-    # ── Path selection ──
-    selected_path = select_path(G, input_node, output_node, energy_sensitivity)
-    logger.info("Network %d: path %s → %s = %s",
-                network_id, input_node, output_node, selected_path)
 
-    # ── Device / split selection per group (identical to run_DiSNet.py) ──
-    current_point_on_path = 0
-    split_ratio = []
-    devices = []
-    trans_rate_forward = []
-    par_trans_rate = []
-    execution_path = []
+def _create_partition_input(split_ratio, dm) -> list:
+    """Fixed create_partition_input(): original has bitwise-& bug mapping layers 4-17
+    all to split_ratio[3]. Correct mapping: 0-3→[0], 4-8→[1], 9-13→[2], 14-17→[3]."""
+    partition_input = []
+    for l in range(18):
+        if l < 4:
+            point = 0
+        elif l < 9:
+            point = 1
+        elif l < 14:
+            point = 2
+        else:
+            point = 3
+        partition = dm["get_partiton_info_DiSNet"](l, l, split_ratio[point])
+        partition_input.append(partition)
+    return partition_input
 
-    for i in range(len(max_par_partitions)):
-        current_max_par_partitions = max_par_partitions[i]
-        p = determine_opt_neighbours(
-            G, selected_path, current_max_par_partitions,
-            current_point_on_path, energy_sensitivity,
+
+# ── LUT-based timing ─────────────────────────────────────────────────────
+
+def _lut_disnet_group(
+    lr, partition_input_grp, trans_rate_mbitps: float,
+    device_node_weights: List[float], hub_weight: float, dpr: float,
+) -> float:
+    """LUT replacement for opt_DiSNet(): same layers-3 boundary + RECV/SEND formulas,
+    infer_layer() replaced by LAYER_IOT_FWD_MS. Returns group time (already /DPR)."""
+    layers_start = int(lr[0])
+    layers_full  = 21 if int(lr[1]) == 18 else int(lr[1])
+    layers_iter  = layers_full - layers_start
+
+    t_CLs = 0.0   # spatial (×DPR inside, /DPR at end → net = raw)
+    t_FLs = 0.0   # FC hub-only (/DPR at end)
+
+    logger.debug("lut_group [l%d..l%d]  hub_w=%.2f  par_bw=%.2f Mbit/s  "
+                 "n_device_weights=%d",
+                 layers_start, layers_full - 1, hub_weight,
+                 trans_rate_mbitps, len(device_node_weights))
+
+    for i in range(layers_iter):
+        p = layers_start + i
+
+        if p < layers_full - 3:   # spatial: horizontal split
+            if i >= len(partition_input_grp):
+                continue
+            pi        = partition_input_grp[i]
+            H_full_in = 224 if p == 0 else LAYER_SPATIAL_OUT[p - 1]
+            C_in      = MODEL_CFG[p][1]
+            C_out     = MODEL_CFG[p][2]
+            W_out     = LAYER_SPATIAL_OUT[p]
+
+            t_sub: List[float] = []
+            for j in range(len(pi[0])):
+                if pi[1][j] == 0:
+                    break
+                H_sub = pi[0][j][1] - pi[0][j][0] + 1
+
+                t_rec = 0.0
+                if i == 0:  # RECV only on first layer of group
+                    t_rec = (32.0 * C_in * H_sub * H_full_in
+                             / (1024.0 * 1024.0 * trans_rate_mbitps))
+
+                w_j        = max(device_node_weights[j] if j < len(device_node_weights) else 1.0, 1e-6)
+                fraction   = H_sub / max(H_full_in, 1)
+                t_cmp      = LAYER_IOT_FWD_MS[p] / 1000.0 * fraction * IOT_REF_WEIGHT / w_j
+                t_cmp_prop = t_cmp * dpr  # ×DPR mirrors opt_DiSNet structure
+
+                # SEND: trim FoV overlap rows
+                if _KERNER_SIZE[p] == 3:
+                    H_out_j = H_sub
+                    rows    = H_out_j - 2 if j not in [0, 8] else H_out_j - 1
+                    t_send  = (32.0 * C_out * rows * W_out
+                               / (1024.0 * 1024.0 * trans_rate_mbitps))
+                elif _KERNER_SIZE[p] == 2:
+                    H_out_j = H_sub // 2
+                    t_send  = (32.0 * C_out * H_out_j * W_out
+                               / (1024.0 * 1024.0 * trans_rate_mbitps))
+                else:
+                    t_send = 0.0
+
+                logger.debug("  l%02d w%d H=%d frac=%.3f rec=%.4f cmp=%.4f snd=%.4f eff=%.4f s",
+                             p, j, H_sub, fraction, t_rec/dpr, t_cmp, t_send/dpr,
+                             (t_rec + t_cmp_prop + t_send) / dpr)
+                t_sub.append(t_rec + t_cmp_prop + t_send)
+
+            if t_sub:
+                logger.debug("  l%02d BN worker=%d eff=%.4f s", p, int(np.argmax(t_sub)), max(t_sub)/dpr)
+                t_CLs += max(t_sub)
+
+        else:  # hub-only: FC layers 18-20 (and trailing layers in groups 0-2)
+            w     = max(hub_weight, 1e-6)
+            t_fl  = LAYER_IOT_FWD_MS[p] / 1000.0 * IOT_REF_WEIGHT / w
+            t_FLs += t_fl
+
+    group_s = (t_CLs + t_FLs) / dpr
+    logger.debug("lut_group [l%d..l%d] spatial=%.4f hub=%.4f total=%.4f s",
+                 layers_start, layers_full-1, t_CLs/dpr, t_FLs/dpr, group_s)
+    return group_s
+
+
+def _analytical_fwd_transfer_s(lr, trans_rate_mbitps: float) -> float:
+    """Analytical replacement for trans_time_forward() using known shapes."""
+    if int(lr[1]) >= 18:
+        return 0.0
+    last_l = int(lr[1]) - 1
+    C      = MODEL_CFG[last_l][2]
+    H      = LAYER_SPATIAL_OUT[last_l]
+    return 32.0 * C * H * H / (1024.0 * 1024.0 * trans_rate_mbitps)
+
+
+# ── Core runner ────────────────────────────────────────────────────────────
+
+def _run_disnet(G, max_par: List[int], max_bw: float,
+                src: int, dst: int, energy: float = 0.5,
+                num_runs: int = 1) -> Dict:
+    """Run DiSNet on G: build plan → LUT group timing → inter-group transfers."""
+    dm, dpr = _import_disnet(), DEVICE_PACE_RATE
+    lr_arr  = dm["cfg"].layer_range  # [[0,4],[4,9],[9,14],[14,18]]
+
+    plan           = _build_plan(G, max_par, max_bw, src, dst, energy)
+    exec_path      = plan["execution_path"]
+    devices        = plan["devices"]
+    trans_rate_fwd = plan["trans_rate_fwd"]
+    par_trans_rate = plan["par_trans_rate"]
+    # NOTE: original create_partition_input() has bitwise-& bug; use corrected version.
+    partition_input = _create_partition_input(plan["split_ratio"], dm)
+
+    logger.info("DiSNet path %d→%d  hubs=%s  workers/grp=%s",
+                src, dst, exec_path, [len(d) for d in devices])
+    logger.debug("  split_ratios (per grp): %s",
+                 [[round(r, 3) for r in sr] for sr in plan["split_ratio"]])
+    logger.debug("  par_trans_rate=%s Mbit/s  trans_rate_fwd=%s Mbit/s",
+                 [round(r, 2) for r in par_trans_rate],
+                 [round(r, 2) for r in trans_rate_fwd])
+
+    grp_times_s: List[float] = []
+    fwd_times_s: List[float] = []
+
+    for j, lr in enumerate(lr_arr):
+        # Node weights for this group's assigned workers
+        device_weights_j = [float(G.nodes[d]["weight"]) for d in devices[j]]
+        hub_weight_j     = float(G.nodes[exec_path[j]]["weight"])
+
+        group_time_s = _lut_disnet_group(
+            lr,
+            partition_input[int(lr[0]):int(lr[1])],
+            par_trans_rate[j],
+            device_weights_j,
+            hub_weight_j,
+            dpr,
         )
-        execution_path.append(p)
-        current_point_on_path = selected_path.index(p)
+        grp_times_s.append(group_time_s)
+        logger.info("  grp %d [l%d-l%d] hub=n%d workers=%s bw=%.1f time=%.4f s",
+                    j, int(lr[0]), int(lr[1])-1, exec_path[j],
+                    [f"n{d}" for d in devices[j]], par_trans_rate[j], group_time_s)
 
-        current_neighbours = []
-        for n in G.neighbors(p):
-            current_neighbours.append(
-                [n, G.nodes[n]["weight"], G[p][n]["weight"]]
-            )
+        # Inter-group forward transfer.
+        fwd_s = 0.0
+        if j < len(lr_arr) - 1:
+            same_hub = exec_path[j] == exec_path[j + 1]
+            same_dev = devices[j]   == devices[j + 1]
+            if same_hub and same_dev:   fwd_s = 0.0
+            elif same_hub:              fwd_s = _analytical_fwd_transfer_s(lr, trans_rate_fwd[j] * 10)  # local link
+            else:                       fwd_s = _analytical_fwd_transfer_s(lr, trans_rate_fwd[j])
+            fwd_s /= dpr
+        fwd_times_s.append(fwd_s)
 
-        if current_point_on_path >= len(selected_path) - 1:
-            path_point = current_point_on_path - 1
-            next_device = selected_path[path_point]
-            current_neighbours.append(
-                [p, G.nodes[p]["weight"], G[p][next_device]["weight"]]
-            )
-            trans_rate_forward.append(
-                G[p][selected_path[current_point_on_path - 1]]["weight"]
-            )
-        else:
-            path_point = current_point_on_path + 1
-            next_device = selected_path[path_point]
-            current_neighbours.append(
-                [p, G.nodes[p]["weight"], G[p][next_device]["weight"]]
-            )
-            trans_rate_forward.append(
-                G[p][selected_path[current_point_on_path + 1]]["weight"]
-            )
-
-        if len(current_neighbours) < current_max_par_partitions:
-            current_max_par_partitions = len(current_neighbours)
-            h_split, dev, throughput = find_split_ratio(current_neighbours)
-        else:
-            subset = select_subset(
-                current_neighbours, current_max_par_partitions
-            )
-            h_split, dev, throughput = find_split_ratio(subset)
-
-        split_ratio.append(h_split)
-        par_trans_rate.append(throughput)
-        devices.append(dev)
-
-    # Cap rates
-    trans_rate_forward = cap_trans_rate(max_bandwidth, trans_rate_forward)
-    par_trans_rate = cap_trans_rate(max_bandwidth, par_trans_rate)
-
-    layer_range     = disnet_cfg.layer_range
-    partition_input = create_partition_input(split_ratio)
-    comp_rate       = split_ratio
-
-    logger.info("  execution_path=%s  devices=%s",
-                execution_path, [len(d) for d in devices])
-
-    # ── Run inference ──
-    latencies = []
-
-    for t in range(num_runs):
-        output = input_batch
-        infer_time = []
-        trans_time_seq = []
-
-        with torch.no_grad():
-            for j in range(len(max_par_partitions)):
-                output, sub_infer_time = opt_DiSNet(
-                    output,
-                    layer_range[j],
-                    partition_input[layer_range[j, 0]:layer_range[j, 1]],
-                    par_trans_rate[j],
-                    comp_rate[j],
-                    split_ratio[j],
-                    model,
-                )
-
-                fowrd_trans_time = 0
-                if j < len(max_par_partitions) - 1:
-                    if execution_path[j] == execution_path[j + 1]:
-                        if devices[j] == devices[j + 1]:
-                            fowrd_trans_time = 0
-                        else:
-                            fowrd_trans_time = trans_time_forward(
-                                output, trans_rate_forward[j] * 10,
-                                layer_range[j],
-                            )
-                    else:
-                        fowrd_trans_time = trans_time_forward(
-                            output, trans_rate_forward[j], layer_range[j],
-                        )
-
-                fowrd_trans_time = fowrd_trans_time / device_pace_rate
-                trans_time_seq.append(fowrd_trans_time)
-                infer_time.append(sub_infer_time)
-
-        total_latency = float(np.sum(infer_time) + np.sum(trans_time_seq))
-        latencies.append(total_latency)
-
-    avg_latency = float(np.mean(latencies))
-
-    result = {
-        "latency_s": avg_latency,
-        "latency_ms": avg_latency * 1000.0,
-        "num_runs": num_runs,
-        "path": selected_path,
-        "execution_path": execution_path,
+    total_s = float(np.sum(grp_times_s) + np.sum(fwd_times_s))
+    logger.info("grp=%s fwd=%s TOTAL=%.4f s (%.1f ms)",
+                [f"{t:.4f}" for t in grp_times_s], [f"{t:.4f}" for t in fwd_times_s],
+                total_s, total_s * 1000.0)
+    return {
+        "latency_s":             total_s,
+        "latency_ms":            total_s * 1000.0,
+        "selected_path":         plan["selected_path"],
+        "execution_path":        exec_path,
         "num_devices_per_group": [len(d) for d in devices],
-        "all_latencies_s": latencies,
+        "all_latencies_s":       [total_s] * num_runs,
     }
 
-    logger.info("Network %d DiSNet live latency: %.4f s (%.2f ms)",
-                network_id, avg_latency, avg_latency * 1000.0)
 
+# ── Public API ─────────────────────────────────────────────────────────────
+
+def run_disnet_on_network(network_id: int = 0, max_bandwidth: float = 15.0,
+                          num_runs: int = 1, input_node: int = 8,
+                          output_node: int = 4,
+                          energy_sensitivity: float = 0.5) -> Dict:
+    """Run DiSNet on one of the four fixed benchmark networks (ID 0–3)."""
+    dm = _import_disnet()
+    old_cwd = os.getcwd(); os.chdir(str(_PROJECT_ROOT))
+    try:    G = dm["read_graph"](network_id)
+    finally: os.chdir(old_cwd)
+    n, max_par = G.number_of_nodes(), _max_par_for(G.number_of_nodes(), dm["cfg"])
+    result = _run_disnet(G, max_par, max_bandwidth, input_node, output_node, energy_sensitivity, num_runs)
+    result.update({"network_id": network_id, "num_nodes": n})
+    logger.info("Network %d: %.4f s (%.1f ms)", network_id, result["latency_s"], result["latency_ms"])
     return result
 
 
-def run_all_networks(
-    max_bandwidth: float = 15.0,
-    num_runs: int = 1,
-    device: str = "cpu",
-) -> Dict[int, Dict]:
-    """Run DiSNet live on all 4 networks and return results per network."""
-    # Lazy import to avoid circular dependency
-    from config import DISNET_GRAPH_PATHS
+def run_disnet_on_graph(G, max_bandwidth: float = 15.0, num_runs: int = 1,
+                        input_node: int = None, output_node: int = None,
+                        energy_sensitivity: float = 0.5,
+                        device: str = "cpu") -> Dict:
+    """Run DiSNet on a pre-loaded NetworkX graph (variable-topology).
+    G.nodes[i]["weight"]=compute rate, G[u][v]["weight"]=link bw (Mbit/s)."""
+    dm = _import_disnet()
+    n  = G.number_of_nodes()
+    if input_node is None:  input_node  = 0
+    if output_node is None: output_node = n - 1
+    if input_node == output_node and n > 1: output_node = (input_node + 1) % n
+    max_par = _max_par_for(n, dm["cfg"])
+    result  = _run_disnet(G, max_par, max_bandwidth, input_node, output_node, energy_sensitivity, num_runs)
+    result["num_nodes"] = n
+    logger.info("Variable graph (%d nodes): %.4f s (%.1f ms)", n, result["latency_s"], result["latency_ms"])
+    return result
 
+
+def run_all_networks(max_bandwidth: float = 15.0, num_runs: int = 1) -> Dict:
+    """Run DiSNet on all four fixed benchmark networks."""
+    from config import DISNET_GRAPH_PATHS
     results = {}
     for net_id in range(len(DISNET_GRAPH_PATHS)):
         if not DISNET_GRAPH_PATHS[net_id].exists():
-            logger.warning("Network %d graph not found, skipping", net_id)
-            continue
+            logger.warning("Network %d: not found, skipping", net_id); continue
         try:
             results[net_id] = run_disnet_on_network(
-                network_id=net_id,
-                max_bandwidth=max_bandwidth,
-                num_runs=num_runs,
-                device=device,
-            )
-        except Exception as e:
-            logger.error("Failed to run DiSNet on network %d: %s", net_id, e)
+                network_id=net_id, max_bandwidth=max_bandwidth, num_runs=num_runs)
+        except Exception as exc:
             import traceback
+            logger.error("Network %d failed: %s", net_id, exc)
             traceback.print_exc()
     return results
 
 
-# ──────────────────────────────────────────────────
-# CLI
-# ──────────────────────────────────────────────────
-
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Run DiSNet live inference")
-    parser.add_argument("--network", type=int, default=-1,
-                        help="Network ID (0-3), -1 for all")
-    parser.add_argument("--bandwidth", type=float, default=15.0)
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--device", type=str, default="cpu")
-    args = parser.parse_args()
-
-    dev = args.device
-    if dev == "auto":
-        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-
+    ap = argparse.ArgumentParser(description="Run DiSNet live inference")
+    ap.add_argument("--network",   type=int,   default=-1)
+    ap.add_argument("--bandwidth", type=float, default=15.0)
+    ap.add_argument("--runs",      type=int,   default=1)
+    args = ap.parse_args()
     if args.network >= 0:
-        result = run_disnet_on_network(
-            network_id=args.network,
-            max_bandwidth=args.bandwidth,
-            num_runs=args.runs,
-            device=dev,
-        )
-        print(f"Network {args.network}: {result['latency_s']:.4f} s "
-              f"({result['latency_ms']:.2f} ms)")
+        r = run_disnet_on_network(args.network, args.bandwidth, args.runs)
+        lat_s = r["latency_s"]; lat_ms = r["latency_ms"]
+        path  = r["selected_path"]; devgrp = r["num_devices_per_group"]
+        print(f"Network {args.network}: {lat_s:.4f} s ({lat_ms:.1f} ms)  "
+              f"path={path}  dev/grp={devgrp}")
     else:
-        results = run_all_networks(
-            max_bandwidth=args.bandwidth,
-            num_runs=args.runs,
-            device=dev,
-        )
-        print("\n=== DiSNet Live Results ===")
-        for net_id, res in sorted(results.items()):
-            print(f"  Network {net_id}: {res['latency_s']:.4f} s "
-                  f"({res['latency_ms']:.2f} ms)  "
-                  f"path={res['path']}  devices={res['num_devices_per_group']}")
+        for nid, r in sorted(run_all_networks(args.bandwidth, args.runs).items()):
+            print(f"  Network {nid}: {r['latency_s']:.4f} s "
+                  f"({r['latency_ms']:.1f} ms)")

@@ -1,129 +1,194 @@
 """
-state_encoder.py – Encode the system state into a flat feature vector.
+state_encoder.py – Encode the system state into a fixed-size topology-agnostic
+feature vector.
 
-The state seen by the RL agent captures three categories:
-  1. **Node features**   – compute capacity, current load  (per node)
-  2. **Edge features**   – bandwidth, latency              (per node-pair)
-  3. **Model features**  – cumulative FLOPs & activation size per vertical group
+Design principle
+----------------
+The observation is split into two complementary parts:
 
-The encoder flattens everything into a single 1-D numpy array so it can be
-fed into a standard MLP policy.
+**Aggregate statistics (topology-size-invariant):**
+  Mean/std/min/max over nodes and links are inherently size-invariant so a
+  single model works for 3-node AND 20-node networks.
+
+**Per-node + adjacency (topology-specific, zero-padded):**
+  The agent selects *concrete node IDs* (hub=3, worker=7), so it must be
+  able to look up the actual properties of each candidate node and know which
+  nodes are actually connected.  Without this the agent cannot learn to prefer
+  high-compute, well-connected nodes — it would just select IDs randomly.
+  Vectors are zero-padded to MAX_NODES so the observation dimension is fixed.
+
+Observation blocks
+------------------
+1. Node stats     – mean, std, min, max of [compute_capacity, current_load, degree]
+                    → 4 × 3 = 12 dims
+2. Link stats     – mean, std, min, max of [bandwidth, latency] for all pairs
+                    → 4 × 2 = 8 dims
+3. Topology meta  – [num_nodes_norm, edge_density, mean/min/max_degree_norm]
+                    → 5 dims
+4. Model features – cumulative FLOPs & max activation size per vertical group
+                    → MAX_GROUPS × 2 = 12 dims
+5. Topo structure – generalizable structural graph features (replaces old network-ID
+                    one-hot which caused memorization instead of generalization):
+                    clustering mean/std, transitivity, assortativity, avg path length,
+                    diameter, degree stats (max/min/std), triangle density,
+                    algebraic connectivity.
+                    → TOPO_STRUCT_DIM = 15 dims
+6. Per-node feats – [compute_capacity_norm, current_load, degree_norm] per slot,
+                    zero-padded to MAX_NODES slots
+                    → MAX_NODES × 3 = 60 dims
+7. Adjacency UTri – upper-triangle of binary adjacency matrix, zero-padded to
+                    MAX_NODES × MAX_NODES, flattened
+                    → MAX_NODES*(MAX_NODES-1)//2 = 190 dims
+
+8. Path/hub info  – per-node features that guide hub selection:
+                    [path_flag, hub_score_norm] per slot,
+                    zero-padded to MAX_NODES slots.
+                    path_flag=1 if the node lies on the src→dst shortest path;
+                    hub_score_norm = compute_capacity × Σbw_to_path_nodes,
+                    normalised by the network maximum.
+                    → MAX_NODES × 2 = 40 dims
+
+Total (default): 12 + 8 + 5 + 12 + 15 + 60 + 190 + 40 = 342 dims
 """
 
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from config import NUM_NODES, NUM_LAYERS, MAX_GROUPS, MODEL_CFG, BW_CONNECTED_THRESHOLD
+from config import (
+    MAX_GROUPS,
+    MAX_NODES,
+    BW_CONNECTED_THRESHOLD,
+    BW_NORM_SCALE,
+)
+
+# ─────────────────────────────────────────────────────
+# Block sizes (kept as module constants for easy import)
+# ─────────────────────────────────────────────────────
+_N_STATS       = 4          # mean, std, min, max
+_NODE_FEATS    = 3          # compute_capacity, current_load, degree
+_LINK_FEATS    = 2          # bandwidth, latency
+MODEL_FEAT_DIM  = 2          # cumulative_flops, activation_size per group
+# Block 5: structural graph features.
+# 11 features used (see _encode_topo_structural) + 4 reserved dims = 15.
+# Replaces the old network-ID one-hot (which only had 15 entries for
+# "5 sizes × 3 topologies" and caused memorisation, not generalisation).
+TOPO_STRUCT_DIM = 15        # structural feature vector size for Block 5
+
+NODE_STAT_DIM  = _N_STATS * _NODE_FEATS                     # 12
+LINK_STAT_DIM  = _N_STATS * _LINK_FEATS                     # 8
+TOPO_META_DIM  = 5                                          # num_nodes_norm, density, deg×3
+MODEL_DIM      = MAX_GROUPS * MODEL_FEAT_DIM                # 12
+PER_NODE_DIM   = MAX_NODES * _NODE_FEATS                    # 60  (padded per-node feats)
+ADJ_DIM        = MAX_NODES * (MAX_NODES - 1) // 2          # 190 (upper-triangle adjacency)
+# Block 8: per-node path-membership flag + hub-candidate score (× 2)
+PATH_HUB_DIM   = MAX_NODES * 2                             # 40
 
 
-# ─────────────────────────────────────────────
-# Feature dimensions (for documentation & env)
-# ─────────────────────────────────────────────
-
-NODE_FEAT_DIM = 3       # [compute_capacity, current_load, degree]
-EDGE_FEAT_DIM = 2       # [bandwidth, latency]
-MODEL_FEAT_DIM = 2      # [cumulative_flops, activation_size]  per group
-ADJ_FEAT_DIM = 1        # binary adjacency indicator per node-pair
-MAX_NETWORKS = 4        # number of DiSNet networks (for one-hot encoding)
-
-def state_dim(num_nodes: int = NUM_NODES, max_groups: int = MAX_GROUPS) -> int:
-    """Return the total flat state vector length."""
-    n_node = num_nodes * NODE_FEAT_DIM
-    n_edge = num_nodes * (num_nodes - 1) * EDGE_FEAT_DIM  # exclude self-loops
-    n_adj  = num_nodes * num_nodes                          # binary adjacency (incl. diagonal)
-    n_model = max_groups * MODEL_FEAT_DIM
-    n_net_id = MAX_NETWORKS                                 # one-hot network ID
-    return n_node + n_edge + n_adj + n_model + n_net_id
+def state_dim(max_groups: int = MAX_GROUPS) -> int:
+    """Return the fixed observation length (independent of topology size)."""
+    return (
+        NODE_STAT_DIM
+        + LINK_STAT_DIM
+        + TOPO_META_DIM
+        + max_groups * MODEL_FEAT_DIM
+        + TOPO_STRUCT_DIM
+        + PER_NODE_DIM
+        + ADJ_DIM
+        + PATH_HUB_DIM   # Block 8: path membership + hub-candidate score
+    )
 
 
-# ─────────────────────────────────────────────
-# Node features
-# ─────────────────────────────────────────────
 
-def encode_node_features(
+# ─────────────────────────────────────────────────────
+# Individual encoders
+# ─────────────────────────────────────────────────────
+
+def _aggregate(arr: np.ndarray) -> np.ndarray:
+    """Return [mean, std, min, max] of a 1-D array."""
+    if len(arr) == 0:
+        return np.zeros(4, dtype=np.float32)
+    return np.array([arr.mean(), arr.std(), arr.min(), arr.max()], dtype=np.float32)
+
+
+def encode_node_stats(
     node_profiles: List[Dict],
     link_profiles: Optional[Dict] = None,
 ) -> np.ndarray:
     """
-    Encode per-node features into an array of shape (num_nodes, NODE_FEAT_DIM).
+    Aggregate node features into a topology-size-invariant vector.
 
-    Features per node: [compute_capacity, current_load, degree].
-    *degree* = number of connected neighbours (bandwidth > threshold),
-    normalised by num_nodes.  This makes it easy for the MLP to identify
-    well-connected hub candidates.
-
-    Parameters
-    ----------
-    node_profiles : list[dict]
-        Each dict has ``compute_capacity`` and ``current_load``.
-    link_profiles : dict, optional
-        Contains ``bandwidth`` matrix; used to compute node degree.
+    Per-node raw features: [compute_capacity, current_load, degree]
+    Output: [mean, std, min, max] for each feature  →  shape (NODE_STAT_DIM,)
     """
     num_nodes = len(node_profiles)
 
-    # Pre-compute per-node degree from adjacency
     degrees = np.zeros(num_nodes, dtype=np.float32)
     if link_profiles is not None:
-        bw = np.array(link_profiles["bandwidth"], dtype=np.float32)
+        bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
         adj = (bw > BW_CONNECTED_THRESHOLD).astype(np.float32)
-        np.fill_diagonal(adj, 0.0)  # exclude self-loops for degree count
-        degrees = adj.sum(axis=1) / num_nodes  # normalised
+        np.fill_diagonal(adj, 0.0)
+        degrees = adj.sum(axis=1) / max(num_nodes, 1)
 
-    feats = []
-    for idx, np_ in enumerate(node_profiles):
-        feats.append([
-            np_["compute_capacity"],
-            np_["current_load"],
-            degrees[idx],
-        ])
-    return np.array(feats, dtype=np.float32)
+    comp = np.array([n["compute_capacity"] for n in node_profiles], dtype=np.float32)
+    load = np.array([n["current_load"]     for n in node_profiles], dtype=np.float32)
+
+    return np.concatenate([
+        _aggregate(comp),
+        _aggregate(load),
+        _aggregate(degrees),
+    ])
 
 
-# ─────────────────────────────────────────────
-# Edge (link) features
-# ─────────────────────────────────────────────
-
-def encode_edge_features(link_profiles: Dict) -> np.ndarray:
+def encode_link_stats(link_profiles: Dict) -> np.ndarray:
     """
-    Encode pairwise link features, excluding self-loops.
+    Aggregate link features into a topology-size-invariant vector.
 
-    Returns shape (num_nodes*(num_nodes-1), EDGE_FEAT_DIM).
+    Per-pair raw features: [bandwidth, latency]  (self-loops excluded)
+    Output: [mean, std, min, max] for each feature  →  shape (LINK_STAT_DIM,)
     """
-    bw = np.array(link_profiles["bandwidth"], dtype=np.float32)
-    lat = np.array(link_profiles["latency"], dtype=np.float32)
-    num_nodes = bw.shape[0]
+    bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+    lat = np.asarray(link_profiles["latency"],   dtype=np.float32)
+    n   = bw.shape[0]
 
-    feats = []
-    for i in range(num_nodes):
-        for j in range(num_nodes):
-            if i != j:
-                feats.append([bw[i, j], lat[i, j]])
-    return np.array(feats, dtype=np.float32)
+    mask     = ~np.eye(n, dtype=bool)
+    # Normalise bandwidth to ≈[0, 1] using BW_NORM_SCALE (max expected MB/s).
+    # This stabilises MLP gradients
+    bw_vals  = np.where(np.isfinite(bw[mask]),  bw[mask],  0.0) / BW_NORM_SCALE
+    lat_vals = np.where(np.isfinite(lat[mask]), lat[mask], 0.0) #not normalized as small latencies are set like 0.5ms in profiling.py 
+
+    return np.concatenate([
+        _aggregate(bw_vals),
+        _aggregate(lat_vals),
+    ])
 
 
-# ─────────────────────────────────────────────
-# Adjacency features (binary connectivity)
-# ─────────────────────────────────────────────
-
-def encode_adjacency(link_profiles: Dict) -> np.ndarray:
+def encode_topo_meta(
+    node_profiles: List[Dict],
+    link_profiles: Dict,
+) -> np.ndarray:
     """
-    Produce a flat binary adjacency vector from link bandwidth.
-
-    A pair (i,j) is marked *connected* (1.0) when its bandwidth exceeds
-    ``BW_CONNECTED_THRESHOLD``; otherwise 0.0.  Self-loops are 1.0.
-
-    Returns shape (num_nodes * num_nodes,).
+    Global topology metadata (all values normalised to [0, 1]):
+      [num_nodes_norm, edge_density, mean_degree_norm,
+       min_degree_norm, max_degree_norm]
     """
-    bw = np.array(link_profiles["bandwidth"], dtype=np.float32)
+    n = len(node_profiles)
+    bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
     adj = (bw > BW_CONNECTED_THRESHOLD).astype(np.float32)
-    np.fill_diagonal(adj, 1.0)
-    return adj.flatten()
+    np.fill_diagonal(adj, 0.0)
 
+    degree            = adj.sum(axis=1)
+    max_possible_edges = max(n * (n - 1) / 2, 1.0)
+    n_edges            = adj.sum() / 2.0
 
-# ─────────────────────────────────────────────
-# Model features (per vertical group)
-# ─────────────────────────────────────────────
+    return np.array([
+        n / MAX_NODES,                          # relative network size
+        n_edges / max_possible_edges,           # edge density
+        degree.mean() / max(n - 1, 1),          # mean normalised degree
+        degree.min()  / max(n - 1, 1),          # min normalised degree
+        degree.max()  / max(n - 1, 1),          # max normalised degree
+    ], dtype=np.float32)
+
 
 def encode_model_features(
     layer_profiles: List[Dict],
@@ -131,52 +196,303 @@ def encode_model_features(
     max_groups: int = MAX_GROUPS,
 ) -> np.ndarray:
     """
-    Encode model features aggregated per vertical group.
+    Aggregate model features per vertical group.
 
-    Parameters
-    ----------
-    layer_profiles : list[dict]
-        Output from ``profiling.profile_all_layers()``.
-    group_boundaries : list[int], optional
-        Indices where vertical splits occur.
-        E.g. ``[0, 3, 6, 9]`` means group-0 = layers 0-2, group-1 = layers 3-5, …
-        If *None*, layers are split evenly into *max_groups*.
-    max_groups : int
-        Number of groups; unused groups are zero-padded.
-
-    Returns
-    -------
-    np.ndarray of shape (max_groups, MODEL_FEAT_DIM)
+    Returns shape (max_groups, MODEL_FEAT_DIM) – same regardless of topology.
     """
     num_layers = len(layer_profiles)
 
-    # Default: even split
     if group_boundaries is None:
         group_boundaries = np.linspace(0, num_layers, max_groups + 1, dtype=int).tolist()
     else:
-        # Ensure the last boundary covers all layers
         if group_boundaries[-1] != num_layers:
             group_boundaries = list(group_boundaries) + [num_layers]
 
     feats = np.zeros((max_groups, MODEL_FEAT_DIM), dtype=np.float32)
-
     for g in range(min(max_groups, len(group_boundaries) - 1)):
-        start = group_boundaries[g]
-        end = group_boundaries[g + 1]
-        group_flops = sum(lp["flops"] for lp in layer_profiles[start:end])
-        group_act = max(
-            (lp["activation_size"] for lp in layer_profiles[start:end]),
-            default=0,
+        start, end = group_boundaries[g], group_boundaries[g + 1]
+        feats[g, 0] = sum(lp["flops"] for lp in layer_profiles[start:end])
+        feats[g, 1] = max(
+            (lp["activation_size"] for lp in layer_profiles[start:end]), default=0
         )
-        feats[g, 0] = group_flops
-        feats[g, 1] = group_act
-
     return feats
 
 
-# ─────────────────────────────────────────────
+def get_path_hub_info(
+    node_profiles: List[Dict],
+    link_profiles: Dict,
+    graph=None,
+    src_node: int = 0,
+    dst_node: int = 0,
+) -> Tuple[List[int], np.ndarray]:
+    """
+    Compute raw path/hub data without encoding into an observation vector.
+
+    Shared logic for both state encoding (``encode_path_hub_features``) and
+    diagnostic logging during training.
+
+    Returns
+    -------
+    path_nodes     : sorted list of node IDs on the src→dst shortest path
+                     (empty list if path is unreachable).
+    hub_scores_norm: np.ndarray of shape (n,) – normalised hub score per node
+                     (compute_capacity × sum-BW-to-path-nodes, ÷ max).
+    """
+    n = len(node_profiles)
+    path_nodes: set = set()
+    try:
+        import networkx as nx
+        if graph is not None and graph.number_of_nodes() > 0:
+            G = graph
+        else:
+            bw = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+            G = nx.Graph()
+            for i in range(min(n, bw.shape[0])):
+                G.add_node(i, weight=node_profiles[i].get("compute_capacity", 1.0))
+            for i in range(min(n, bw.shape[0])):
+                for j in range(i + 1, min(n, bw.shape[1])):
+                    if bw[i][j] > BW_CONNECTED_THRESHOLD:
+                        G.add_edge(i, j, weight=float(bw[i][j]))
+        if G.has_node(src_node) and G.has_node(dst_node) and nx.has_path(G, src_node, dst_node):
+            # weight=None → unweighted shortest path (fewest hops)
+            sp = nx.shortest_path(G, src_node, dst_node, weight=None)
+            path_nodes = set(sp)
+    except Exception:
+        path_nodes = set()
+
+    bw_arr = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+    hub_scores = np.zeros(n, dtype=np.float32)
+    for i in range(min(n, bw_arr.shape[0])):
+        cap = float(node_profiles[i].get("compute_capacity", 1.0))
+        nbrs = [
+            float(bw_arr[i][j])
+            for j in path_nodes
+            if j < bw_arr.shape[1] and i != j and bw_arr[i][j] > BW_CONNECTED_THRESHOLD
+        ]
+        hub_scores[i] = cap * (sum(nbrs) if nbrs else 0.0)
+
+    max_score = hub_scores.max() if hub_scores.max() > 0 else 1.0
+    return sorted(path_nodes), hub_scores / max_score
+
+
+def encode_path_hub_features(
+    node_profiles: List[Dict],
+    link_profiles: Dict,
+    max_nodes: int = MAX_NODES,
+    graph=None,
+    src_node: int = 0,
+    dst_node: int = 0,
+) -> np.ndarray:
+    """
+    Block 8: Per-node path-membership flag and hub-candidate score.
+
+    For each node slot (zero-padded to MAX_NODES):
+      [0] path_flag       – 1.0 if the node lies on the shortest path
+                            between src_node and dst_node, else 0.0.
+      [1] hub_score_norm  – DiSNet hub score (compute_capacity × sum_bw_to_path)
+                            normalised by the maximum across all nodes, so
+                            the agent can directly rank hub candidates.
+
+    Shape: (MAX_NODES * 2,) = (PATH_HUB_DIM,)
+    """
+    path_nodes_list, hub_scores_norm = get_path_hub_info(
+        node_profiles, link_profiles, graph, src_node, dst_node
+    )
+    path_set = set(path_nodes_list)
+    n = len(node_profiles)
+    out = np.zeros((max_nodes, 2), dtype=np.float32)
+    for i in range(min(n, max_nodes)):
+        out[i, 0] = 1.0 if i in path_set else 0.0
+        out[i, 1] = hub_scores_norm[i] if i < len(hub_scores_norm) else 0.0
+    return out.flatten()
+
+
+def encode_per_node_features(
+    node_profiles: List[Dict],
+    link_profiles: Dict,
+    max_nodes: int = MAX_NODES,
+) -> np.ndarray:
+    """
+    Per-node feature vector, zero-padded to *max_nodes* slots.
+
+    Each node slot contains: [compute_capacity_norm, current_load, degree_norm]
+      - compute_capacity_norm : capacity / max_capacity_in_network  → [0, 1]
+      - current_load          : raw load value                       → [0, 1]
+      - degree_norm           : undirected degree / (max_nodes - 1) → [0, 1]
+
+    Node slots beyond len(node_profiles) are zero-padded (indicating absence).
+
+    Shape: (max_nodes * 3,) = (PER_NODE_DIM,)
+    """
+    n = len(node_profiles)
+    bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+    adj = (bw > BW_CONNECTED_THRESHOLD).astype(np.float32)
+    np.fill_diagonal(adj, 0.0)
+    degrees = adj.sum(axis=1)  # shape (n,)
+
+    comp = np.array([nd["compute_capacity"] for nd in node_profiles], dtype=np.float32)
+    load = np.array([nd["current_load"]     for nd in node_profiles], dtype=np.float32)
+
+    max_comp   = comp.max() if comp.max() > 0 else 1.0
+    max_degree = max(max_nodes - 1, 1)
+
+    out = np.zeros((max_nodes, 3), dtype=np.float32)
+    for i in range(min(n, max_nodes)):
+        out[i, 0] = comp[i]    / max_comp      # compute capacity (normalised)
+        out[i, 1] = load[i]                    # current load (already [0,1])
+        out[i, 2] = degrees[i] / max_degree    # degree (normalised)
+
+    return out.flatten()   # shape (max_nodes * 3,)
+
+
+def encode_adjacency(
+    link_profiles: Dict,
+    max_nodes: int = MAX_NODES,
+) -> np.ndarray:
+    """
+    Binary adjacency upper triangle, zero-padded to *max_nodes* × *max_nodes*.
+
+    The agent needs to know which concrete node IDs are connected so it can
+    learn to assign workers that are reachable from the chosen hub.
+
+    Encoding:
+      - 1.0  if the edge (i, j) exists  (bandwidth > BW_CONNECTED_THRESHOLD)
+      - 0.0  if no edge or padding slot
+
+    Only the upper triangle (i < j) is stored to avoid redundancy.
+
+    Shape: (max_nodes * (max_nodes - 1) // 2,) = (ADJ_DIM,)
+    """
+    bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+    n   = bw.shape[0]
+    adj = (bw > BW_CONNECTED_THRESHOLD).astype(np.float32)
+    np.fill_diagonal(adj, 0.0)
+
+    # Embed into MAX_NODES × MAX_NODES padded matrix
+    padded = np.zeros((max_nodes, max_nodes), dtype=np.float32)
+    actual = min(n, max_nodes)
+    padded[:actual, :actual] = adj[:actual, :actual]
+
+    # Extract upper triangle (indices where i < j)
+    rows, cols = np.triu_indices(max_nodes, k=1)
+    return padded[rows, cols]  # shape (ADJ_DIM,)
+
+
+# ─────────────────────────────────────────────────────
+# Block 5: Structural graph features
+# ─────────────────────────────────────────────────────
+
+def _encode_topo_structural(
+    node_profiles: List[Dict],
+    link_profiles: Dict,
+    max_dims: int = TOPO_STRUCT_DIM,
+    graph=None,
+) -> np.ndarray:
+    """
+    Topology-structural features that generalise across graph sizes and instances.
+
+    These replace the old network-ID one-hot encoding, which caused the policy to
+    memorise specific training graph IDs rather than learning transferable heuristics.
+
+    Features (up to max_dims=15 dims):
+      0  mean_clustering_coeff
+      1  std_clustering_coeff
+      2  transitivity (global clustering coefficient)
+      3  degree_assortativity mapped from [-1,1] → [0,1]
+      4  avg_shortest_path_length / num_nodes
+      5  diameter / MAX_NODES
+      6  max_degree / (num_nodes - 1)
+      7  min_degree / (num_nodes - 1)
+      8  degree_std  / (num_nodes - 1)
+      9  triangle_density  (triangles / max_possible_triangles)
+     10  algebraic_connectivity / max_degree   (Fiedler value, connectivity measure)
+     11-14: zeros reserved for future features
+
+    All values are in [0, 1].  Exceptions (disconnected graph, n<2) produce zeros.
+    """
+    out = np.zeros(max_dims, dtype=np.float32)
+    try:
+        import networkx as nx
+
+        G = graph
+        if G is None or G.number_of_nodes() == 0:
+            bw = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+            n_bw = bw.shape[0]
+            G = nx.Graph()
+            for i in range(n_bw):
+                G.add_node(i)
+            for i in range(n_bw):
+                for j in range(i + 1, n_bw):
+                    if bw[i][j] > BW_CONNECTED_THRESHOLD:
+                        G.add_edge(i, j)
+
+        n = G.number_of_nodes()
+        if n < 2:
+            return out
+
+        degrees = [d for _, d in G.degree()]
+        max_deg = max(degrees) if degrees else 1
+
+        # 0-1: clustering coefficients
+        clust_vals = list(nx.clustering(G).values())
+        out[0] = float(np.mean(clust_vals))
+        out[1] = float(np.std(clust_vals))
+
+        # 2: transitivity
+        out[2] = float(nx.transitivity(G))
+
+        # 3: degree assortativity, normalised to [0, 1].
+        # nx returns float('nan') (not an exception) when all degrees are equal
+        # (zero variance), so we must check isfinite rather than rely on try/except.
+        try:
+            _assort = nx.degree_assortativity_coefficient(G)
+            out[3] = float((_assort + 1.0) / 2.0) if np.isfinite(_assort) else 0.5
+        except Exception:
+            out[3] = 0.5
+
+        # 4: avg shortest path length (normalised)
+        try:
+            out[4] = float(nx.average_shortest_path_length(G)) / max(n, 1)
+        except Exception:
+            out[4] = 1.0   # disconnected – worst case
+
+        # 5: diameter (normalised)
+        try:
+            out[5] = float(nx.diameter(G)) / MAX_NODES
+        except Exception:
+            out[5] = 1.0
+
+        # 6-8: degree stats
+        norm = max(n - 1, 1)
+        out[6] = float(max(degrees)) / norm
+        out[7] = float(min(degrees)) / norm
+        out[8] = float(np.std(degrees)) / norm
+
+        # 9: triangle density
+        triangles = sum(nx.triangles(G).values()) // 3
+        max_tri = max(n * (n - 1) * (n - 2) // 6, 1)
+        out[9] = float(triangles) / max_tri
+
+        # 10: algebraic connectivity (Fiedler) normalised by max degree
+        try:
+            _alg = nx.algebraic_connectivity(G)
+            out[10] = float(_alg) / max(max_deg, 1) if np.isfinite(_alg) else 0.0
+        except Exception:
+            out[10] = 0.0
+
+        # 11-14: reserved (zeros)
+
+    except Exception:
+        pass   # return zero vector on any unexpected failure
+
+    # Belt-and-suspenders: replace any remaining NaN/Inf that slipped through
+    # (e.g. from NetworkX returning silent NaN on degenerate graphs) with 0.
+    return np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0)
+
+
+# ─────────────────────────────────────────────────────
 # Full state encoder
-# ─────────────────────────────────────────────
+# ─────────────────────────────────────────────────────
 
 def encode_state(
     node_profiles: List[Dict],
@@ -186,54 +502,84 @@ def encode_state(
     max_groups: int = MAX_GROUPS,
     normalize: bool = True,
     network_id: Optional[int] = None,
+    # max_nodes is accepted but ignored – retained for call-site compatibility
+    max_nodes: Optional[int] = None,
+    # Graph and routing context for Block 8
+    graph=None,
+    src_node: int = 0,
+    dst_node: int = 0,
 ) -> np.ndarray:
     """
-    Build the complete flat state vector.
+    Build the fixed-size state vector (342 dims by default).
 
-    Parameters
-    ----------
-    node_profiles, link_profiles, layer_profiles
-        Outputs from the profiling module.
-    group_boundaries : list[int], optional
-        Vertical split boundaries (see ``encode_model_features``).
-    max_groups : int
-        Maximum number of vertical groups.
-    normalize : bool
-        If True, z-score normalize each feature block independently.
-    network_id : int, optional
-        Index of the current DiSNet network (0-3).  Encoded as a one-hot
-        vector so the agent can learn per-topology strategies.
+    Combines topology-agnostic aggregate statistics (Blocks 1–5) with
+    topology-specific per-node features, adjacency (Blocks 6–7), and
+    path/hub-candidate features (Block 8) so that the agent can both
+    generalise across topology sizes AND make informed decisions about
+    which concrete node IDs to select.
 
     Returns
     -------
-    np.ndarray of shape (state_dim,)
+    np.ndarray of shape (state_dim(max_groups),)  [default: 342]
     """
-    node_feats = encode_node_features(node_profiles, link_profiles).flatten()
-    edge_feats = encode_edge_features(link_profiles).flatten()
-    adj_feats  = encode_adjacency(link_profiles)
-    model_feats = encode_model_features(
-        layer_profiles, group_boundaries, max_groups
-    ).flatten()
+    _max_n = max_nodes if max_nodes is not None else MAX_NODES
 
-    # Network identity one-hot (helps the MLP learn per-topology strategies)
-    net_id_feats = np.zeros(MAX_NETWORKS, dtype=np.float32)
-    if network_id is not None and 0 <= network_id < MAX_NETWORKS:
-        net_id_feats[network_id] = 1.0
+    # ── Blocks 1–4: aggregate statistics ──
+    node_stats  = encode_node_stats(node_profiles, link_profiles)
+    link_stats  = encode_link_stats(link_profiles)
+    topo_meta   = encode_topo_meta(node_profiles, link_profiles)
+    model_feats = encode_model_features(layer_profiles, group_boundaries, max_groups).flatten()
 
     if normalize:
-        node_feats = _zscore(node_feats)
-        edge_feats = _zscore(edge_feats)
+        node_stats  = _zscore(node_stats)
+        link_stats  = _zscore(link_stats)
         model_feats = _zscore(model_feats)
-        # adjacency is binary {0,1} — do NOT normalize
-        # net_id is one-hot — do NOT normalize
+        # topo_meta is already normalised to [0,1] – skip z-score
 
-    return np.concatenate([node_feats, edge_feats, adj_feats, model_feats, net_id_feats]).astype(np.float32)
+    # ── Block 5: topology structural features (replaces network-ID one-hot) ──
+    # The old one-hot caused the policy to memorise specific training graph IDs
+    # rather than learning transferable heuristics.  Structural features
+    # (clustering, assortativity, path lengths, …) describe the *shape* of the
+    # graph in a way that generalises across topology sizes and instances.
+    # network_id is accepted in the signature for backward compatibility but ignored.
+    net_id_feats = _encode_topo_structural(
+        node_profiles, link_profiles, TOPO_STRUCT_DIM, graph=graph
+    )
 
+    # ── Block 6: per-node padded features ──
+    # Each slot: [compute_capacity_norm, current_load, degree_norm]
+    # Allows the agent to look up the actual profile of each candidate node.
+    per_node = encode_per_node_features(node_profiles, link_profiles, _max_n)
+
+    # ── Block 7: adjacency upper triangle (padded) ──
+    # Tells the agent which pairs of nodes are directly connected so it can
+    # avoid assigning workers that are not reachable from the chosen hub.
+    adj_feats = encode_adjacency(link_profiles, _max_n)
+
+    # ── Block 8: path membership + hub-candidate score (padded) ──
+    # Tells the agent which nodes are on the src→dst shortest path and
+    # which nodes are the best hubs (high compute × high BW to path).
+    path_hub = encode_path_hub_features(
+        node_profiles, link_profiles, _max_n,
+        graph=graph, src_node=src_node, dst_node=dst_node,
+    )
+
+    return np.concatenate([
+        node_stats,
+        link_stats,
+        topo_meta,
+        model_feats,
+        net_id_feats,
+        per_node,
+        adj_feats,
+        path_hub,
+    ]).astype(np.float32)
+
+
+# ─────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────
 
 def _zscore(arr: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-    """Zero-mean, unit-variance normalization."""
-    mu = arr.mean()
-    std = arr.std()
-    if std < eps:
-        return arr - mu
-    return (arr - mu) / std
+    mu, std = arr.mean(), arr.std()
+    return arr - mu if std < eps else (arr - mu) / std

@@ -1,32 +1,22 @@
 """
-action_space.py – Discrete structured action space for split-inference optimisation.
+action_space.py – Discrete structured action space for split-inference.
 
-Architecture: **One Global Orchestrator Hub + Horizontal & Vertical Splitting**
+The agent makes 5 decisions per episode:
+  0. num_active_groups  ∈ {1 … MAX_GROUPS}
+  1. vertical weights   MAX_GROUPS × {0 … N_VERT_WEIGHTS-1}
+  2. horizontal chunks  MAX_GROUPS × {1 … MAX_CHUNKS}
+  3. hub selection      1 × {0 … num_nodes-1}
+  4. node assignment    MAX_GROUPS × MAX_CHUNKS × {0 … num_nodes-1}
 
-The agent makes 4 types of decisions:
-
-1. **Vertical split** – ``MAX_GROUPS`` weight values ∈ {0, …, N_VERT_WEIGHTS-1},
-   normalised proportionally into layer counts summing to ``NUM_LAYERS``.
-   At least ``MIN_GROUPS`` groups are guaranteed to be active (hard constraint).
-2. **Horizontal split** – ``MAX_GROUPS`` chunk counts, each ∈ {1, …, MAX_CHUNKS}.
-3. **Hub selection** – 1 node ID ∈ {0, …, num_nodes-1} for the global
-   orchestrator through which all inter-group data flows.
-4. **Node assignment** – ``MAX_GROUPS × MAX_CHUNKS`` node IDs,
-   each ∈ {0, …, num_nodes-1}, one per chunk per group.
-
-Star topology:  all RECV/SEND goes hub ↔ workers.
-
-Also provides:
-  • ``compute_connectivity_penalty`` for shaped reward
-  • ``sample_random_action`` for baselines
+All inter-node communication uses a star topology (hub ↔ workers).
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
-from config import NUM_LAYERS, NUM_NODES, MAX_GROUPS, MAX_CHUNKS, N_VERT_WEIGHTS, MIN_GROUPS
+from config import NUM_LAYERS, NUM_NODES, MAX_GROUPS, MAX_CHUNKS, N_VERT_WEIGHTS
 
 
 # ─────────────────────────────────────────────────
@@ -44,26 +34,41 @@ class ActionSpec:
         Total layers in the target DNN.
     max_groups : int
         Maximum allowed vertical groups.
+    min_groups : int
+        Minimum allowed vertical groups.  Defaults to 1 so the agent can
+        freely discover the optimal grouping without any external floor.
     max_chunks : int
-        Maximum horizontal chunks per group.
+        Maximum horizontal chunks per group.  A value of 1 means the agent
+        can choose to skip horizontal splitting for a group entirely.
     num_nodes : int
         Number of IoT / edge nodes.
     """
-    num_layers: int = NUM_LAYERS
-    max_groups: int = MAX_GROUPS
-    max_chunks: int = MAX_CHUNKS
-    num_nodes: int = NUM_NODES
+    num_layers: int = NUM_LAYERS #21
+    max_groups: int = MAX_GROUPS #6
+    min_groups: int = 1 
+    max_chunks: int = MAX_CHUNKS #20
+    num_nodes: int = NUM_NODES #10 -> weird 
 
     # ── Derived dimensions ──────────────────────
 
     @property
+    def num_groups_dim(self) -> int:
+        """One decision: how many vertical groups to activate."""
+        return 1
+
+    @property
+    def num_groups_nvec(self) -> int:
+        """Categories for num_groups: {min_groups, ..., max_groups}."""
+        return self.max_groups - self.min_groups + 1
+
+    @property
     def vertical_dim(self) -> int:
-        """Number of categorical decisions for vertical split."""
+        """Number of weight decisions for vertical split (always max_groups slots)."""
         return self.max_groups
 
     @property
     def horizontal_dim(self) -> int:
-        """Number of categorical decisions for horizontal split."""
+        """Number of chunk-count decisions for horizontal split (always max_groups slots)."""
         return self.max_groups
 
     @property
@@ -79,18 +84,24 @@ class ActionSpec:
     @property
     def total_dim(self) -> int:
         """Total number of independent categorical decisions."""
-        return self.vertical_dim + self.horizontal_dim + self.hub_dim + self.assignment_dim
+        return (
+            self.num_groups_dim
+            + self.vertical_dim
+            + self.horizontal_dim
+            + self.hub_dim
+            + self.assignment_dim
+        )
 
     # ── Per-head option counts ──────────────────
 
     @property
     def vertical_nvec(self) -> int:
-        """Number of categories per vertical-split decision."""
+        """Number of categories per vertical-split weight decision."""
         return N_VERT_WEIGHTS
 
     @property
     def horizontal_nvec(self) -> int:
-        """Number of categories per horizontal-split decision."""
+        """Number of categories per horizontal-split chunk decision."""
         return self.max_chunks
 
     @property
@@ -105,12 +116,22 @@ class ActionSpec:
 
     @property
     def multi_discrete_nvec(self) -> List[int]:
-        """``nvec`` array for ``gymnasium.spaces.MultiDiscrete``."""
-        vert = [self.vertical_nvec] * self.vertical_dim
-        horiz = [self.horizontal_nvec] * self.horizontal_dim
-        hub = [self.hub_nvec] * self.hub_dim
-        assign = [self.assignment_nvec] * self.assignment_dim
-        return vert + horiz + hub + assign
+        """
+        ``nvec`` array for ``gymnasium.spaces.MultiDiscrete``.
+
+        Layout (head order matters for decode_action):
+          [num_groups_nvec]  ← 1 value: which group-count to activate
+          [N_VERT_WEIGHTS] × max_groups
+          [max_chunks]     × max_groups
+          [num_nodes]      × 1            (hub)
+          [num_nodes]      × (max_groups × max_chunks)
+        """
+        num_g  = [self.num_groups_nvec]    * self.num_groups_dim
+        vert   = [self.vertical_nvec]      * self.vertical_dim
+        horiz  = [self.horizontal_nvec]    * self.horizontal_dim
+        hub    = [self.hub_nvec]           * self.hub_dim
+        assign = [self.assignment_nvec]    * self.assignment_dim
+        return num_g + vert + horiz + hub + assign
 
 
 # Global default spec
@@ -124,35 +145,24 @@ DEFAULT_SPEC = ActionSpec()
 def decode_vertical_split(
     raw: np.ndarray,
     num_layers: int = NUM_LAYERS,
-    min_active_groups: int = MIN_GROUPS,
+    num_active_groups: Optional[int] = None,
 ) -> List[int]:
     """
-    Convert discrete weight indices into a valid vertical split.
+    Convert discrete weight indices into layer counts per group.
 
-    **Hard constraint:** at least ``min_active_groups`` groups will
-    receive ≥ 1 layer.  This guarantees the model is always partitioned
-    into multiple segments.
-
-    Parameters
-    ----------
-    raw : np.ndarray of shape (max_groups,)
-        Integer weights ∈ {0, …, N_VERT_WEIGHTS-1}.
-    num_layers : int
-        Total layers to distribute.
-    min_active_groups : int
-        Minimum number of groups that must have ≥ 1 layer.
-
-    Returns
-    -------
-    group_sizes : list[int]
-        Layer counts per group, summing to ``num_layers``.
+    ``num_active_groups`` controls how many groups are activated; inactive
+    groups receive 0 layers.  Every active group gets at least 1 layer;
+    rounding errors are corrected so sizes always sum to ``num_layers``.
     """
     n = len(raw)
-    min_active = min(min_active_groups, n, num_layers)
-    weights = raw.astype(float)
+    active = num_active_groups if num_active_groups is not None else n
+    active = int(np.clip(active, 1, min(n, num_layers)))
 
-    # Ensure the first `min_active` groups have non-zero weight
-    for i in range(min_active):
+    weights = raw.astype(float)
+    # Inactive groups contribute nothing
+    weights[active:] = 0.0
+    # Guarantee every active group has non-zero weight so it receives ≥ 1 layer
+    for i in range(active):
         weights[i] = max(weights[i], 1.0)
 
     total = weights.sum()
@@ -162,24 +172,24 @@ def decode_vertical_split(
     props = weights / total
     sizes = np.round(props * num_layers).astype(int)
     sizes = np.maximum(sizes, 0)
+    sizes[active:] = 0  # hard-zero inactive groups after rounding
 
-    # Enforce: first `min_active` groups must have ≥ 1 layer
-    for i in range(min_active):
+    # Enforce: every active group must have ≥ 1 layer
+    for i in range(active):
         if sizes[i] == 0:
             sizes[i] = 1
 
-    # Fix rounding so total == num_layers
+    # Fix rounding error so layers sum to num_layers
     diff = num_layers - sizes.sum()
     if diff > 0:
-        idx = np.argmax(sizes)
+        idx = int(np.argmax(sizes[:active]))
         sizes[idx] += diff
     elif diff < 0:
-        sorted_idx = np.argsort(-sizes)
+        sorted_idx = np.argsort(-sizes[:active])
         for si in sorted_idx:
             if diff == 0:
                 break
-            min_allowed = 1 if si < min_active else 0
-            removable = sizes[si] - min_allowed
+            removable = sizes[si] - 1  # keep ≥ 1 per active group
             remove = min(removable, -diff)
             sizes[si] -= remove
             diff += remove
@@ -190,26 +200,19 @@ def decode_vertical_split(
 def decode_horizontal_split(
     raw: np.ndarray,
     max_chunks: int = MAX_CHUNKS,
-    min_chunks: int = 2,
+    min_chunks: int = 1,
+    num_active_groups: Optional[int] = None,
 ) -> List[int]:
     """
-    Convert discrete indices into chunk counts.
+    Convert discrete indices into chunk counts per group.
 
-    Parameters
-    ----------
-    raw : np.ndarray of shape (max_groups,)
-        Indices ∈ {0, …, max_chunks-1}.
-    min_chunks : int
-        Minimum chunks per group (default 2) to ensure horizontal
-        splitting actually happens.  The agent learns the optimal
-        count above this floor.
-
-    Returns
-    -------
-    chunks_per_group : list[int]   each ∈ [min_chunks, max_chunks]
+    Active groups: each ∈ [min_chunks, max_chunks].
+    Inactive groups (index ≥ num_active_groups): 0.
     """
     chunks = (raw + 1).astype(int)
     chunks = np.clip(chunks, min_chunks, max_chunks)
+    if num_active_groups is not None:
+        chunks[num_active_groups:] = 0
     return chunks.tolist()
 
 
@@ -242,35 +245,15 @@ def decode_node_assignment(
     adjacency: Optional[np.ndarray] = None,
 ) -> List[List[int]]:
     """
-    Convert discrete node indices into nested assignment lists.
+    Convert discrete node indices into assignment[group][chunk] = node_id.
 
-    **Hard constraints**:
-
-    1. Each chunk within a group is assigned to a *distinct* node –
-       mirroring DiSNet, which sends each horizontal partition to a
-       physically different device.
-    2. Every worker (non-hub) node must be **connected** to the hub
-       in the adjacency graph.  If the agent selects a disconnected
-       node, it is remapped to the nearest connected alternative.
-
-    Remapping priority: hub-connected nodes first, then any remaining
-    node (round-robin).
-
-    Parameters
-    ----------
-    raw : np.ndarray of shape (max_groups * max_chunks,)
-        Node IDs ∈ {0, …, num_nodes-1}.
-    hub_node : int, optional
-        If provided (together with *adjacency*), enforce connectivity.
-    adjacency : ndarray (num_nodes, num_nodes), optional
-        Binary connectivity matrix (1.0 = connected).
-
-    Returns
-    -------
-    assignment : list[list[int]]
-        ``assignment[g][c]`` = node ID for group *g*, chunk *c*.
-        All node IDs within a group are guaranteed to be distinct
-        (as long as n_chunks ≤ num_nodes).
+    Enforces three hard constraints:
+      1. The hub node is always the first worker in every active group.
+         This ensures inter-group feature transfers stay at the hub (cost=0),
+         exactly like DiSNet's routing strategy.
+      2. All chunks in a group use *distinct* nodes.
+      3. Every worker must be *connected* to the hub (via adjacency matrix).
+         Disconnected nodes are remapped to the nearest connected alternative.
     """
     raw = raw.reshape(max_groups, max_chunks)
 
@@ -287,12 +270,20 @@ def decode_node_assignment(
         row: List[int] = []
         used: set = set()
         n_c = chunks_per_group[g] if g < len(chunks_per_group) else 0
-        for c in range(n_c):
+        if n_c == 0:
+            assignment.append(row)
+            continue
+
+        # ── Constraint 1: hub is always first worker in every active group ──
+        if hub_node is not None:
+            row.append(hub_node)
+            used.add(hub_node)
+
+        for c in range(len(row), n_c):
             node_id = int(raw[g, c]) % num_nodes
 
             # ── Connectivity constraint: remap to hub-connected node ──
             if connected is not None and node_id not in connected:
-                # Pick the first connected node not yet used in this group
                 remapped = False
                 for cn in connected:
                     if cn not in used:
@@ -300,12 +291,12 @@ def decode_node_assignment(
                         remapped = True
                         break
                 if not remapped:
-                    # All connected nodes used; fall back to any node
-                    pass
+                    # No connected unused node exists — fall back to hub
+                    # (hub is always connected; duplicate is acceptable here)
+                    node_id = hub_node
 
             # ── Distinct-node constraint ──
             if node_id in used and len(used) < num_nodes:
-                # Prefer connected nodes first
                 if connected is not None:
                     found = False
                     for cn in connected:
@@ -314,7 +305,6 @@ def decode_node_assignment(
                             found = True
                             break
                     if not found:
-                        # All connected nodes used; fall back to round-robin
                         while node_id in used and len(used) < num_nodes:
                             node_id = (node_id + 1) % num_nodes
                 else:
@@ -344,21 +334,32 @@ def decode_action(
 
     Returns
     -------
-    dict with ``group_sizes``, ``chunks``, ``hub_node``, ``assignment``.
+    dict with ``group_sizes``, ``chunks``, ``hub_node``, ``assignment``,
+    ``num_active_groups``.
     """
-    v_end = spec.vertical_dim
-    h_end = v_end + spec.horizontal_dim
-    hub_end = h_end + spec.hub_dim
+    # ── Head 0: num_active_groups ────────────────────────────────────────
+    # raw_action[0] ∈ {0, …, num_groups_nvec-1}  maps to  {min_groups, …, max_groups}
+    num_active_groups = int(raw_action[0]) + spec.min_groups
+    num_active_groups = int(np.clip(num_active_groups, spec.min_groups, spec.max_groups))
 
-    raw_v = raw_action[:v_end]
-    raw_h = raw_action[v_end:h_end]
+    offset  = spec.num_groups_dim          # 1
+    v_end   = offset + spec.vertical_dim
+    h_end   = v_end  + spec.horizontal_dim
+    hub_end = h_end  + spec.hub_dim
+
+    raw_v   = raw_action[offset:v_end]
+    raw_h   = raw_action[v_end:h_end]
     raw_hub = raw_action[h_end:hub_end]
-    raw_a = raw_action[hub_end:]
+    raw_a   = raw_action[hub_end:]
 
-    from config import MIN_CHUNKS_PER_GROUP
-    group_sizes = decode_vertical_split(raw_v, spec.num_layers)
-    chunks = decode_horizontal_split(raw_h, spec.max_chunks,
-                                     min_chunks=MIN_CHUNKS_PER_GROUP)
+    group_sizes = decode_vertical_split(
+        raw_v, spec.num_layers, num_active_groups=num_active_groups
+    )
+    chunks = decode_horizontal_split(
+        raw_h, spec.max_chunks,
+        min_chunks=1,
+        num_active_groups=num_active_groups,
+    )
     hub_node = decode_hub_selection(raw_hub, spec.num_nodes)
     assignment = decode_node_assignment(
         raw_a, chunks, spec.num_nodes, spec.max_groups, spec.max_chunks,
@@ -366,10 +367,11 @@ def decode_action(
     )
 
     return {
-        "group_sizes": group_sizes,
-        "chunks": chunks,
-        "hub_node": hub_node,
-        "assignment": assignment,
+        "group_sizes":        group_sizes,
+        "chunks":             chunks,
+        "hub_node":           hub_node,
+        "assignment":         assignment,
+        "num_active_groups":  num_active_groups,   # expose for reward / logging
     }
 
 
@@ -385,27 +387,10 @@ def compute_connectivity_penalty(
     adjacency: np.ndarray,
 ) -> float:
     """
-    Penalty for hub–worker pairs that are disconnected.
+    Count disconnected hub-worker pairs (returns float penalty ≥ 0).
 
-    In the star topology every inter-group and intra-group transfer
-    passes through the global hub, so the hub must be connected to
-    each active worker.
-
-    Penalises:
-      • Each active chunk whose node ≠ hub *and* is not a neighbour
-        of the hub.  Cost = 1.0 per disconnected pair.
-
-    Parameters
-    ----------
-    group_sizes : list[int]
-    chunks : list[int]
-    hub_node : int
-    assignment : list[list[int]]
-    adjacency : (num_nodes, num_nodes) float array, 1.0 = connected.
-
-    Returns
-    -------
-    float – total penalty (≥ 0).
+    In the star topology every transfer passes through the hub, so each
+    active worker must be connected to it.  Cost = 1.0 per disconnected pair.
     """
     penalty = 0.0
     for g in range(len(group_sizes)):
@@ -436,14 +421,17 @@ def sample_random_action(spec: ActionSpec = DEFAULT_SPEC) -> np.ndarray:
 # ─────────────────────────────────────────────────
 if __name__ == "__main__":
     spec = ActionSpec(num_nodes=10, max_chunks=10)
-    print(f"total_dim = {spec.total_dim}")
-    print(f"nvec lengths: vert={spec.vertical_dim}×{spec.vertical_nvec}  "
-          f"horiz={spec.horizontal_dim}×{spec.horizontal_nvec}  "
-          f"hub={spec.hub_dim}×{spec.hub_nvec}  "
-          f"assign={spec.assignment_dim}×{spec.assignment_nvec}")
+    print(f"total_dim    = {spec.total_dim}")
+    print(f"num_groups   : 1 × {spec.num_groups_nvec} options  "
+          f"({spec.min_groups}..{spec.max_groups} groups)")
+    print(f"vertical     : {spec.vertical_dim} × {spec.vertical_nvec}")
+    print(f"horizontal   : {spec.horizontal_dim} × {spec.horizontal_nvec}")
+    print(f"hub          : {spec.hub_dim} × {spec.hub_nvec}")
+    print(f"assignment   : {spec.assignment_dim} × {spec.assignment_nvec}")
 
     act = sample_random_action(spec)
     decoded = decode_action(act, spec)
+    print(f"\nnum_active_groups = {decoded['num_active_groups']}")
     print(f"group_sizes = {decoded['group_sizes']}  (sum={sum(decoded['group_sizes'])})")
     print(f"chunks = {decoded['chunks']}")
     print(f"hub_node = {decoded['hub_node']}")

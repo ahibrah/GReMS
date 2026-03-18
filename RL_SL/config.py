@@ -21,15 +21,20 @@ PROFILE_DIR = DATA_DIR / "offline_profiles"
 # Ensure directories exist
 PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
-# Profiling file paths (JSON)
+# Profiling file paths (JSON) — only used by profiling.py CLI to save
+# custom timed runs; not required for training or evaluation.
 LAYER_PROFILE_PATH = PROFILE_DIR / "layer_profiles.json"
-NODE_PROFILE_PATH = PROFILE_DIR / "node_profiles.json"
-LINK_PROFILE_PATH = PROFILE_DIR / "link_profiles.json"
 
 # Trained model checkpoint
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
 CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 BEST_MODEL_PATH = CHECKPOINT_DIR / "ppo_best.pt"
+
+# Variable-topology networks checkpoint (separate from DiSNet checkpoint)
+VARIABLE_NET_CHECKPOINT_DIR = CHECKPOINT_DIR / "variable_networks"
+VARIABLE_NET_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+VARIABLE_NET_BEST_PATH = VARIABLE_NET_CHECKPOINT_DIR / "ppo_best.pt"
+VARIABLE_NET_FINAL_PATH = VARIABLE_NET_CHECKPOINT_DIR / "ppo_final.pt"
 
 # ──────────────────────────────────────────────
 # Neural network (target model being split)
@@ -70,6 +75,38 @@ MODEL_CFG = [
 NUM_LAYERS = len(MODEL_CFG)  # 21
 
 # ──────────────────────────────────────────────
+# Per-layer CPU forward times (ms)
+# ──────────────────────────────────────────────
+# Measured on the server CPU via  python profiling.py --device cpu
+# and stored here so that no separate profiling step is needed before
+# training or evaluation.  These serve as IoT-device compute proxies
+# (CPU is roughly comparable to a Jetson Nano / Raspberry Pi 4 for
+# VGG-16 inference).  Total ≈ 896 ms for a full forward pass.
+LAYER_FWD_MS = [
+    102.388,  #  0  conv1_1
+    193.368,  #  1  conv1_2
+      1.880,  #  2  pool1
+      3.295,  #  3  conv2_1
+     97.095,  #  4  conv2_2
+      0.945,  #  5  pool2
+      3.367,  #  6  conv3_1
+     94.969,  #  7  conv3_2
+     96.094,  #  8  conv3_3
+      0.495,  #  9  pool3
+      2.991,  # 10  conv4_1
+     96.467,  # 11  conv4_2
+     96.289,  # 12  conv4_3
+      0.256,  # 13  pool4
+      1.980,  # 14  conv5_1
+      2.011,  # 15  conv5_2
+      2.110,  # 16  conv5_3
+      0.076,  # 17  pool5
+    100.073,  # 18  fc6
+      0.280,  # 19  fc7
+      0.106,  # 20  fc8
+]
+
+# ──────────────────────────────────────────────
 # VGG-16 spatial & kernel config (for FoV computation)
 # ──────────────────────────────────────────────
 # (kernel_size, stride, padding) per layer – matches vgg16 dict in field_DiSNet.py
@@ -108,12 +145,43 @@ LAYER_SPATIAL_OUT = [
 ]
 
 # ──────────────────────────────────────────────
+# IoT Reference LUT  (Jetson Nano MAXN, calibrated)
+# ──────────────────────────────────────────────
+# DiSNet measured Jetson Nano MAXN (CPU, float32, VGG-16): 7 253.3 ms total.
+# Server CPU total from LAYER_FWD_MS above:                   896.5 ms.
+# Calibration scale: 7253.3 / 896.5 ≈ 8.09×
+#
+# IOT_REF_WEIGHT = 1  ↔  Jetson Nano MAXN speed (slowest reference device).
+# A node of weight W executes layer l in:
+#     LAYER_IOT_FWD_MS[l] * IOT_REF_WEIGHT / W   milliseconds
+# which gives:
+#   weight=1  → Jetson Nano MAXN speed  (~7 250 ms total)
+#   weight=4  → 5W-mode Nano equivalent (~4 200 ms / 8.09 × 4 ≈ 4 × ratio)
+#   weight=10 → fast edge node           (~  725 ms total)
+#
+# This keeps results directly comparable with DiSNet paper measurements
+# while correctly modelling heterogeneous node capacities via node_weight.
+_IOT_CALIBRATION_SCALE = 7253.297 / 896.5   # ≈ 8.09
+IOT_REF_WEIGHT         = 1                   # reference node weight (Jetson Nano MAXN)
+LAYER_IOT_FWD_MS       = [t * _IOT_CALIBRATION_SCALE for t in LAYER_FWD_MS]
+
+# ──────────────────────────────────────────────
 # IoT network
 # ──────────────────────────────────────────────
 NUM_NODES = 10                      # number of IoT / edge nodes (matches DiSNet networks)
 DEFAULT_COMP_POWERS = [4, 2, 4, 8, 4, 2, 8, 7, 6, 9]   # from DiSNet network0 node caps
 DEFAULT_TRANS_POWERS = [1.0, 1.0, 1.0, 1.0, 1.0,
                         1.0, 1.0, 1.0, 1.0, 1.0]        # normalised (bandwidth from graph)
+
+# ── Variable-topology generalisation ──
+# MAX_NODES is the largest topology we ever train/evaluate on.
+# All observations are padded to state_dim(MAX_NODES, MAX_GROUPS) so a
+# SINGLE model works across ALL network sizes (3 … MAX_NODES nodes).
+MAX_NODES = 20                      # pad observations & action-space to this size
+VARIABLE_NETWORKS_DIR = PROJECT_ROOT / "variable_networks"
+# Training sizes (held-out test: 20 nodes)
+VARIABLE_TRAIN_SIZES = [3, 4, 5, 6, 7, 8, 9, 10]
+VARIABLE_TEST_SIZES  = [20]
 
 # ── DiSNet network comparison mode ──
 # Paths to all 4 DiSNet NetworkX graphs for direct comparison.
@@ -122,47 +190,90 @@ DISNET_GRAPH_PATHS = [
     DISNET_NETWORKS_DIR / f"network{i}.txt" for i in range(4)
 ]
 DISNET_GRAPH_PATH = DISNET_GRAPH_PATHS[0]   # default (backward compat)
-DISNET_BW_CAP = 15.0   # max bandwidth cap (Mbit/s), matching DiSNet's throughput_cap
+# DISNET_BW_CAP: ceiling applied when loading any network topology.
+# Must be ≥ BW_RANGE upper bound in generate_variable_networks.py.
+# At ~1 300 Mbit/s horizontal splitting starts to beat hub-only for
+# VGG16 in a star topology; 10 000 Mbit/s is the upper training cap.
+DISNET_BW_CAP = 200.0      # Mbit/s – matches BW_RANGE upper bound
+
+# DISNET_PAPER_BW_CAP: bandwidth cap used in the original DiSNet paper
+# experiments (get_throughput_cap() → [10, 15] Mbit/s).  Use this for
+# run_all_networks() comparisons against CSV baselines so the timing
+# model matches actual IoT WiFi conditions.
+DISNET_PAPER_BW_CAP = 15.0  # Mbit/s – original paper conditions
+
+# BW_NORM_SCALE: normalises raw link-bandwidth (MB/s) to ≈[0,1] in state encoder.
+BW_NORM_SCALE = 25.0       # MB/s  (= 200 Mbit/s / 8)
 
 # ──────────────────────────────────────────────
 # Environment / action-space limits
 # ──────────────────────────────────────────────
-MAX_GROUPS = 6          # max vertical-split groups (blocks of consecutive layers)
-MAX_CHUNKS = NUM_NODES  # max horizontal-split chunks per group (≤ NUM_NODES;
-                        # more chunks than nodes just causes same-node
-                        # sequential execution with no benefit)
-MAX_PIPELINE_DEPTH = MAX_GROUPS   # pipeline stages
+# MAX_GROUPS and MAX_CHUNKS are pure capacity ceilings – they define the
+# size of the action vector, NOT a required minimum.  The agent freely
+# learns how many groups (1 … MAX_GROUPS) and how many chunks
+# (1 … MAX_CHUNKS) minimise latency.  Groups / chunks beyond the
+# agent-chosen active count are zeroed out at decode time.
+MAX_GROUPS = 6          # max vertical-split groups
+MAX_CHUNKS = MAX_NODES  # max horizontal chunks per group
+MAX_PIPELINE_DEPTH = MAX_GROUPS
 
 # ──────────────────────────────────────────────
 # Latency model (matching DiSNet conventions)
 # ──────────────────────────────────────────────
-DEVICE_PACE_RATE = 10   # IoT devices ~10× slower than profiling GPU
-                        # (same value used by DiSNet, see configurations.py)
-# FLOPS_PER_MS = 15_000_000  # (unused) FLOPs-per-ms calibration constant.
-                              # We use real GPU-measured forward_time_ms instead,
-                              # matching DiSNet's approach (time.time() measurement).
+DEVICE_PACE_RATE = 1    # Use raw LUT timings for more realistic absolute latency.
+                        # Applied only to transfer times (not compute), mirroring
+                        # DiSNet's  ``fowrd_trans_time /= device_pace_rate``.
+                        # Compute time uses CPU-profiled layer_profiles directly
+                        # (profiling.py --device cpu), which approximate IoT speed.
+                        # NOTE: profiles must be regenerated with --device cpu.
+
+# Device scaling realism: heterogeneous devices have diminishing returns.
+# effective_speedup = 1 + DEVICE_SCALING_DIMINISHING_RETURN * (node_weight - 1)
+# Ranges: 0.0 (perfect linear scaling) to 1.0 (no speedup from heterogeneity).
+DEVICE_SCALING_DIMINISHING_RETURN = 0.4
+
+# Fixed overheads (ms) — account for setup, sync, and network stack costs.
+# These are added independently per group/hop and are NOT scaled by device speed.
+OVERHEAD_REMOTE_NODE_SETUP = 5.0   # per remote worker: connection, GPU memory alloc, etc.
+OVERHEAD_PER_CHUNK = 1.5            # per chunk: packing/unpacking, serialization overhead
+OVERHEAD_PER_DATA_TRANSFER = 0.5    # per send or recv operation: network stack latency
 
 # ──────────────────────────────────────────────
 # Reward
 # ──────────────────────────────────────────────
 ALPHA = 5.0             # reward = -ALPHA * log(latency_ms)
-                        # Higher alpha → bigger reward differences → stronger gradients
-CONNECTIVITY_PENALTY_BETA = 0.5  # penalty per disconnected hub-worker pair
+CONNECTIVITY_PENALTY_BETA = 30.0   # penalty per disconnected hub-worker pair — firm enough to discourage ✗conn without killing early exploration
 
-# ── Splitting enforcement ──
-# Hard constraint: at least MIN_GROUPS active vertical groups.
-# This ensures the model is always partitioned into multiple segments.
-MIN_GROUPS = 4                  # at least 4 active vertical groups (matching DiSNet)
+# Curriculum connectivity penalty annealing
+# Ramps linearly from START to END over WARMUP_STEPS, then holds at END.
+# Low early → allows G=3/4 exploration; high late → enforces robustness.
+CONN_PENALTY_START        = 5.0        # very low: G=3+ exploration in early rollouts
+CONN_PENALTY_END          = 50.0       # high: strong robustness enforcement at convergence
+CONN_PENALTY_WARMUP_STEPS = 1_000_000  # ramp over first 1M of ~5M total steps
+MIN_DISTINCT_NODES = 2          # hub + at least 1 worker always required
+# SINGLE_NODE_PENALTY must exceed the latency advantage of hub-only.
+# Best hub-only (lat≈7ms): base=-9.7, so total=-9.7-P-26.2.
+# Worst reasonable 2-split (lat=50 s): base=-54, mp=0, bonuses=+7 → -47.
+# P=140 keeps hub-only plans strongly dominated after realism updates.
+SINGLE_NODE_PENALTY = 140.0     # stronger penalty to avoid low-diversity local minima
+WORKER_DIVERSITY_PENALTY = 0.0   # disabled — per-group memory penalty now drives splitting
 
-# Minimum horizontal chunks per active group.
-# Forces at least 2 chunks so horizontal splitting actually happens.
-# The agent learns the OPTIMAL number of chunks beyond this minimum.
-MIN_CHUNKS_PER_GROUP = 2
+# ── Memory constraint (IoT device RAM limit) ──────────────────────────────
+# VGG16 peak activation memory ≈ 500 MB total; a weak IoT device typically
+# has 128–256 MB free → can hold at most ~10/21 layers at once.
+# If any node is assigned more than MAX_LAYERS_PER_NODE layers across all
+# groups it participates in, a proportional penalty is applied.
+MAX_LAYERS_PER_NODE    = 7      # reference only — env uses dynamic threshold per topology
+MEMORY_OVERLOAD_PENALTY = 200.0 # strong enough that even 1 overloaded node forces higher G
+# Dynamic threshold: NUM_LAYERS / ceil(sqrt(num_nodes))
+#   N=3,4: threshold=10.5 → G=2 penalty-free  (latency decides G=2 vs G=3)
+#   N=5–9: threshold=7.0  → G=3 penalty-free  (G=2: ~33/node penalty)
+#   N=10:  threshold=5.25 → G=4 penalty-free  (G=3: ~17/node, G=2: ~50/node)
+# Above the topology-appropriate floor, latency alone decides the optimal G.
 
-# Minimum distinct nodes and worker diversity
-MIN_DISTINCT_NODES = 3          # at least 3 distinct nodes must be used
-SINGLE_NODE_PENALTY = 10.0      # flat reward penalty when < MIN_DISTINCT_NODES
-WORKER_DIVERSITY_PENALTY = 2.0  # penalty per group where all chunks go to same node
+# Exploration bonuses
+NODE_UTIL_BONUS  = 25.0  # incentivise horizontal workers — stronger signal for N=7-10
+VSPLIT_BONUS     = 0.0   # not needed — memory penalty drives G≥3
 
 # ──────────────────────────────────────────────
 # Discrete action space
@@ -177,14 +288,14 @@ PPO_LR = 3e-4                   # initial learning rate (annealed linearly to 0)
 PPO_GAMMA = 1.0                 # discount (1.0 for one-step episodes)
 PPO_GAE_LAMBDA = 1.0            # GAE lambda (unused in one-step, kept for generality)
 PPO_CLIP_EPS = 0.2              # clipping epsilon
-PPO_ENTROPY_COEFF = 0.01         # entropy bonus — increased for better exploration
-                                 # across different hub choices per network
+PPO_ENTROPY_COEFF = 0.12         # entropy bonus — high to prevent premature policy collapse
+                                 # and force exploration across topology-diverse training
 PPO_VALUE_COEFF = 0.5           # value loss weight
 PPO_MAX_GRAD_NORM = 0.5         # gradient clipping
 PPO_EPOCHS = 4                  # update epochs per rollout
-PPO_BATCH_SIZE = 64             # mini-batch size
+PPO_BATCH_SIZE = 128            # mini-batch size
 NUM_ROLLOUT_STEPS = 512         # steps collected per rollout
-TOTAL_TIMESTEPS = 500_000       # total training steps
+TOTAL_TIMESTEPS = 5_000_000     # total training steps (increased for 400-network diversity)
 
 # ──────────────────────────────────────────────
 # Training
