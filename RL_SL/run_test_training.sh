@@ -42,18 +42,20 @@ python3 generate_variable_networks.py \
 
 echo ""
 echo "======================================================================"
-echo "Step 2: TEST – Train PPO 25k steps, log every rollout..."
-echo "  obs_dim=342  NODE_UTIL_BONUS  VSPLIT_BONUS  entropy=0.05"
+echo "Step 2: TEST – Train GNN PPO 25k steps, log every rollout..."
+echo "  obs_dim=553  GNNActorCritic  entropy=0.06  clip=0.15"
 echo "======================================================================"
 python3 train.py \
     --variable-networks \
     --timesteps 25000 \
     --rollout 512 \
     --log-interval 1 \
-    --lr 3e-4 \
+    --lr 2e-4 \
     --seed 42 \
     --device cuda \
-    --offline
+    --offline \
+    --entropy-coeff 0.06 \
+    --clip-eps 0.15
 
 echo ""
 echo "======================================================================"

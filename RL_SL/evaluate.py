@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import torch
+import torch.nn as nn
 
 from config import (
     BEST_MODEL_PATH,
@@ -24,7 +25,8 @@ from config import (
     VARIABLE_TEST_SIZES,
 )
 from environment import SplitEnv
-from model import ActorCritic
+# model.py (MLP) is kept for reference only; GNN is the active architecture.
+from gnn_model import build_model
 from utils import set_seed, setup_logging
 
 logger = setup_logging("evaluate")
@@ -35,7 +37,7 @@ logger = setup_logging("evaluate")
 # ─────────────────────────────────────────────────
 
 def evaluate_policy(
-    ac: ActorCritic,
+    ac: nn.Module,
     env: SplitEnv,
     episodes: int = EVAL_EPISODES,
     deterministic: bool = True,
@@ -47,6 +49,7 @@ def evaluate_policy(
     rewards = []
     distinct_nodes_list = []
     hub_nodes_list = []
+    g_values = []
     details: List[Dict] = []
 
     for _ in range(episodes):
@@ -59,6 +62,7 @@ def evaluate_policy(
         rewards.append(reward)
         distinct_nodes_list.append(info.get("num_distinct_nodes", 0))
         hub_nodes_list.append(info.get("hub_node", -1))
+        g_values.append(info.get("num_active_groups", 0))
         details.append(info)
 
     # Most-common hub across episodes
@@ -71,6 +75,8 @@ def evaluate_policy(
         "max_latency": float(np.max(latencies)),
         "mean_reward": float(np.mean(rewards)),
         "mean_distinct_nodes": float(np.mean(distinct_nodes_list)),
+        "mean_g": float(np.mean(g_values)) if g_values else 0.0,
+        "all_latencies_ms": latencies,
         "hub_mode": hub_mode,
         "details": details,
     }
@@ -159,7 +165,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
     fig_a1b, ax_a1b = plt.subplots(figsize=(9, 6))
     w2 = 0.30
 
-    bars_rl_a = ax_a1b.bar(x - w2 / 2, rl_lats, w2, label="RL Agent (Ours)",
+    bars_rl_a = ax_a1b.bar(x - w2 / 2, rl_lats, w2, label="RL Agent",
                            color="#2196F3", edgecolor="black", linewidth=0.8, zorder=3)
     bars_dl_a = ax_a1b.bar(x + w2 / 2, disnet_live, w2, label="DiSNet",
                            color="#4CAF50", edgecolor="black", linewidth=0.8, zorder=3)
@@ -236,7 +242,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
     fig_b1, ax_b1 = plt.subplots(figsize=(10, 6))
     w3 = 0.25
 
-    bars_rl_b = ax_b1.bar(x - w3, rl_lats, w3, label="RL Agent (Ours)",
+    bars_rl_b = ax_b1.bar(x - w3, rl_lats, w3, label="RL Agent",
                           color="#2196F3", edgecolor="black", linewidth=0.8, zorder=3)
     bars_dl_b = ax_b1.bar(x, disnet_live, w3, label="DiSNet",
                           color="#4CAF50", edgecolor="black", linewidth=0.8, zorder=3)
@@ -445,21 +451,12 @@ def main_all_networks(
         )
 
         obs_d = env.observation_space.shape[0]   # state_dim(max_groups), topology-agnostic
-        ac = ActorCritic(obs_d, env.spec_action)
+        ac = build_model(obs_d, env.spec_action)
         ckpt = Path(model_path)
         if ckpt.exists():
-            try:
-                ac.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
-            except RuntimeError as e:
-                logger.warning("Checkpoint shape mismatch, loading compatible weights only: %s", e)
-                saved_sd = torch.load(ckpt, map_location=device, weights_only=True)
-                cur_sd   = ac.state_dict()
-                compat   = {k: v for k, v in saved_sd.items()
-                            if k in cur_sd and v.shape == cur_sd[k].shape}
-                cur_sd.update(compat)
-                ac.load_state_dict(cur_sd)
-                logger.warning("Loaded %d/%d compatible weight tensors from checkpoint.",
-                               len(compat), len(saved_sd))
+            raw_ckpt = torch.load(ckpt, map_location=device, weights_only=False)
+            _sd = raw_ckpt["model"] if isinstance(raw_ckpt, dict) and "model" in raw_ckpt else raw_ckpt
+            ac.load_state_dict(_sd)
         else:
             logger.warning("Checkpoint %s not found, using untrained model.", ckpt)
         ac = ac.to(device)
@@ -563,7 +560,8 @@ def main_variable_networks(
     from run_disnet_live import run_disnet_on_graph as _run_disnet_on_graph
     from run_modnn_live import run_modnn_on_graph as _run_modnn_on_graph
 
-    _LIVE_TIMEOUT_S = 90   # give DiSNet/MODNN max 90 s per graph
+    _LIVE_TIMEOUT_S       = 90   # give DiSNet/MODNN max 90 s per graph (small)
+    _LIVE_TIMEOUT_LARGE_S = 10   # fast-fail on large graphs (select_path is exponential)
 
     def _run_with_timeout(fn, *args, timeout=_LIVE_TIMEOUT_S, **kwargs):
         with ThreadPoolExecutor(max_workers=1) as ex:
@@ -588,8 +586,11 @@ def main_variable_networks(
     from config import MAX_NODES as _MAX_NODES
     ref_env = SplitEnv(num_nodes=_MAX_NODES, use_offline_profiles=False, seed=seed)
     obs_d = ref_env.observation_space.shape[0]
-    ac = ActorCritic(obs_d, ref_env.spec_action)
-    ac.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
+    # Support both plain state-dict checkpoints and dict-wrapped checkpoints.
+    raw_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    _state_dict = raw_ckpt["model"] if isinstance(raw_ckpt, dict) and "model" in raw_ckpt else raw_ckpt
+    ac = build_model(obs_d, ref_env.spec_action)
+    ac.load_state_dict(_state_dict)
     ac = ac.to(device)
     ac.eval()
 
@@ -603,7 +604,7 @@ def main_variable_networks(
     print("=" * 80)
 
     # ── Shared helper: evaluate one topology ──
-    def _eval_one(net_path, *, run_baselines: bool):
+    def _eval_one(net_path, *, run_baselines: bool, baseline_timeout: int = _LIVE_TIMEOUT_S):
         try:
             node_profiles, link_profiles = generate_profiles_from_disnet_graph(
                 str(net_path), max_bandwidth_cap=DISNET_BW_CAP,
@@ -627,7 +628,10 @@ def main_variable_networks(
         rl_stats = evaluate_policy(ac, env, episodes=episodes, device=device)
 
         # RL latency: mean over all evaluated episodes (already computed by evaluate_policy)
-        rl_lat_s = rl_stats["mean_latency"] / 1000.0
+        rl_lat_s     = rl_stats["mean_latency"] / 1000.0
+        rl_lat_std_s = rl_stats["std_latency"]  / 1000.0
+        rl_all_lats_s = [v / 1000.0 for v in rl_stats["all_latencies_ms"]]
+        rl_mean_g    = rl_stats.get("mean_g", 0.0)
 
         disnet_lat_s = disnet_info = modnn_lat_s = modnn_info = None
         if run_baselines:
@@ -638,15 +642,15 @@ def main_variable_networks(
             try:
                 res = _run_with_timeout(_run_disnet_on_graph, G,
                                         max_bandwidth=DISNET_BW_CAP,
-                                        num_runs=1, device="cpu")
+                                        num_runs=1, device="cpu",
+                                        timeout=baseline_timeout)
                 disnet_lat_s = res["latency_s"]
                 disnet_info  = (f"live ({res['num_nodes']}n, "
                                 f"grps={len(res['execution_path'])}, "
                                 f"dev/grp={res['num_devices_per_group']})")
             except (_TimeoutError, Exception) as exc:
-                reason = "timeout >90s" if isinstance(exc, _TimeoutError) else str(exc)
-                logger.warning("DiSNet failed on %s: %s",
-                               net_name, reason)
+                reason = f"timeout >{baseline_timeout}s" if isinstance(exc, _TimeoutError) else str(exc)
+                logger.warning("DiSNet failed on %s: %s", net_name, reason)
                 disnet_lat_s = None
                 disnet_info  = f"FAILED: {reason}"
 
@@ -654,26 +658,29 @@ def main_variable_networks(
             try:
                 res = _run_with_timeout(_run_modnn_on_graph, G,
                                         max_bandwidth=DISNET_BW_CAP,
-                                        num_runs=1, device="cpu")
+                                        num_runs=1, device="cpu",
+                                        timeout=baseline_timeout)
                 modnn_lat_s = res["latency_s"]
                 modnn_info  = (f"live ({res['num_devices']}d, "
                                f"nodes={res['device_nodes']})")
             except (_TimeoutError, Exception) as exc:
-                reason = "timeout >90s" if isinstance(exc, _TimeoutError) else str(exc)
-                logger.warning("MODNN failed on %s: %s",
-                               net_name, reason)
+                reason = f"timeout >{baseline_timeout}s" if isinstance(exc, _TimeoutError) else str(exc)
+                logger.warning("MODNN failed on %s: %s", net_name, reason)
                 modnn_lat_s = None
                 modnn_info  = f"FAILED: {reason}"
 
         return {
-            "net_name":     net_name,
-            "num_nodes":    num_nodes,
-            "rl_lat_s":     rl_lat_s,
-            "rl_lat_ms":    rl_lat_s * 1000.0,
-            "disnet_lat_s": disnet_lat_s,
-            "disnet_info":  disnet_info,
-            "modnn_lat_s":  modnn_lat_s,
-            "modnn_info":   modnn_info,
+            "net_name":       net_name,
+            "num_nodes":      num_nodes,
+            "rl_lat_s":       rl_lat_s,
+            "rl_lat_ms":      rl_lat_s * 1000.0,
+            "rl_lat_std_s":   rl_lat_std_s,
+            "rl_all_lats_s":  rl_all_lats_s,
+            "rl_mean_g":      rl_mean_g,
+            "disnet_lat_s":   disnet_lat_s,
+            "disnet_info":    disnet_info,
+            "modnn_lat_s":    modnn_lat_s,
+            "modnn_info":     modnn_info,
         }
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -726,7 +733,7 @@ def main_variable_networks(
         print(f"    vs MODNN:  {impr_m:+.1f}%  [{beat_m}]" if m is not None else f"    vs MODNN:  N/A  [FAILED]")
 
         small_results[name] = rec
-        sm_labels.append(f"{nn}n\n{name.split('_')[-1]}")
+        sm_labels.append(f"{nn}\n{name.split('_')[-1]}")
         sm_rl.append(rl)
         sm_d.append(d if d is not None else float("nan"))
         sm_m.append(m if m is not None else float("nan"))
@@ -749,7 +756,7 @@ def main_variable_networks(
     print(f"\n{'─'*80}")
     print(f"  Phase 2 – Large test graphs  {VARIABLE_TEST_SIZES}n  –  "
           f"{len(large_paths)} graphs")
-    print(f"  (DiSNet/MODNN omitted – select_path() is exponential on dense 20-node graphs)")
+    print(f"  (DiSNet/MODNN skipped – select_path() is exponential on dense large graphs)")
     print(f"{'─'*80}")
 
     large_results: dict = {}
@@ -766,9 +773,11 @@ def main_variable_networks(
 
         print(f"\n  {name}  ({nn} nodes)  [TEST – unseen, RL only]")
         print(f"    RL Agent:  {rl:.4f} s  ({rec['rl_lat_ms']:.2f} ms)")
+        print(f"    DiSNet:    N/A (exponential complexity on {nn}-node graphs)")
+        print(f"    MODNN:     N/A (exponential complexity on {nn}-node graphs)")
 
         large_results[name] = rec
-        lg_labels.append(f"{nn}n\n{name.split('_')[-1]}")
+        lg_labels.append(f"{nn}\n{name.split('_')[-1]}")
         lg_rl.append(rl)
 
     # ── Summary ──
@@ -796,6 +805,7 @@ def main_variable_networks(
 
     if large_results:
         print(f"\n  Phase 2 – Large test graphs ({len(large_results)} networks, RL only):")
+        print(f"    (DiSNet/MODNN inapplicable – exponential path-selection complexity)")
         for name, r in large_results.items():
             print(f"    {name}: RL={r['rl_lat_s']:.4f}s  "
                   f"(generalises to unseen {r['num_nodes']}-node topology)")
@@ -807,6 +817,7 @@ def main_variable_networks(
         _plot_variable_comparison(
             sm_labels, sm_rl, sm_d, sm_m, sm_splits, plot_dir
         )
+        _plot_paper_figures(small_results, plot_dir)
     if lg_rl:
         _plot_large_generalization(lg_labels, lg_rl, plot_dir)
 
@@ -826,14 +837,14 @@ def _plot_variable_comparison(
         return
 
     # ── Aggregate by node count (mean per size) ──
-    unique_sizes = sorted(set(int(lbl.split("n")[0]) for lbl in labels))
+    unique_sizes = sorted(set(int(lbl.split("\n")[0]) for lbl in labels))
     agg_rl, agg_d, agg_m = [], [], []
     for n_s in unique_sizes:
-        idxs = [i for i, lbl in enumerate(labels) if lbl.startswith(str(n_s) + "n")]
+        idxs = [i for i, lbl in enumerate(labels) if lbl.startswith(str(n_s) + "\n")]
         agg_rl.append(np.mean([rl_lats[i]     for i in idxs]))
         agg_d.append( np.mean([disnet_lats[i] for i in idxs]))
         agg_m.append( np.mean([modnn_lats[i]  for i in idxs]))
-    size_labels = [f"{n}n" for n in unique_sizes]
+    size_labels = [str(n) for n in unique_sizes]
 
     x  = np.arange(len(unique_sizes))
     w  = 0.25
@@ -878,23 +889,30 @@ def _plot_variable_comparison(
     plt.close(fig)
 
     # ── Second plot: scaling with node count ──
-    unique_sizes = sorted(set(int(lbl.split("n")[0]) for lbl in labels))
+    unique_sizes = sorted(set(int(lbl.split("\n")[0]) for lbl in labels))
     fig2, ax3 = plt.subplots(figsize=(10, 6))
     size_rl, size_d, size_m = {}, {}, {}
+    size_rl_std, size_d_std, size_m_std = {}, {}, {}
     for n_s in unique_sizes:
-        idxs = [i for i, lbl in enumerate(labels) if lbl.startswith(str(n_s) + "n")]
+        idxs = [i for i, lbl in enumerate(labels) if lbl.startswith(str(n_s) + "\n")]
         if idxs:
-            size_rl[n_s] = np.mean([rl_lats[i] for i in idxs])
-            size_d[n_s]  = np.mean([disnet_lats[i] for i in idxs])
-            size_m[n_s]  = np.mean([modnn_lats[i] for i in idxs])
+            rl_v = [rl_lats[i]     for i in idxs]
+            d_v  = [disnet_lats[i] for i in idxs]
+            m_v  = [modnn_lats[i]  for i in idxs]
+            size_rl[n_s]     = np.mean(rl_v);  size_rl_std[n_s] = np.std(rl_v)
+            size_d[n_s]      = np.mean(d_v);   size_d_std[n_s]  = np.std(d_v)
+            size_m[n_s]      = np.mean(m_v);   size_m_std[n_s]  = np.std(m_v)
 
     xs = sorted(size_rl.keys())
-    ax3.plot(xs, [size_rl[n] for n in xs], "o-", lw=2.5, ms=8,
-             color="#2196F3", label="RL Agent (Ours)")
-    ax3.plot(xs, [size_d[n]  for n in xs], "s--", lw=2.5, ms=8,
-             color="#4CAF50", label="DiSNet ")
-    ax3.plot(xs, [size_m[n]  for n in xs], "D--", lw=2.5, ms=8,
-             color="#FF9800", label="MODNN ")
+    ax3.errorbar(xs, [size_rl[n] for n in xs], yerr=[size_rl_std[n] for n in xs],
+                 fmt="o-", lw=2.5, ms=8, color="#2196F3", label="RL Agent",
+                 capsize=4, capthick=1.5, elinewidth=1.5)
+    ax3.errorbar(xs, [size_d[n]  for n in xs], yerr=[size_d_std[n]  for n in xs],
+                 fmt="s--", lw=2.5, ms=8, color="#4CAF50", label="DiSNet",
+                 capsize=4, capthick=1.5, elinewidth=1.5)
+    ax3.errorbar(xs, [size_m[n]  for n in xs], yerr=[size_m_std[n]  for n in xs],
+                 fmt="D--", lw=2.5, ms=8, color="#FF9800", label="MODNN",
+                 capsize=4, capthick=1.5, elinewidth=1.5)
     ax3.set_xlabel("Number of Nodes in Network", fontsize=13)
     ax3.set_ylabel("Mean Inference Latency (s)", fontsize=13)
     ax3.set_title("Latency Scaling with Network Size\n"
@@ -910,7 +928,8 @@ def _plot_variable_comparison(
 
 
 def _plot_large_generalization(labels: list, rl_lats: list, save_dir: Path):
-    """Bar chart of RL-agent latency on large (20-node) unseen test graphs."""
+    """Bar chart of RL-agent latency on large (20-node) unseen test graphs.
+    DiSNet/MODNN are omitted — their path-selection is exponential on dense large graphs."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -919,16 +938,17 @@ def _plot_large_generalization(labels: list, rl_lats: list, save_dir: Path):
         logger.warning("matplotlib not available – skipping large-graph plot.")
         return
 
+    tick_labels = [lbl.split("\n")[1] for lbl in labels]
     x = np.arange(len(labels))
     fig, ax = plt.subplots(figsize=(max(6, 2 * len(labels)), 5))
-    ax.bar(x, rl_lats, color="#2196F3", edgecolor="k", lw=0.8,
-           label="RL Agent (Ours)")
+    ax.bar(x, rl_lats, color="#2196F3", edgecolor="k", lw=0.8, label="RL Agent")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=10)
-    ax.set_xlabel("Number of Nodes in Network", fontsize=12)
+    ax.set_xticklabels(tick_labels, fontsize=10)
+    ax.set_xlabel("Topology Index", fontsize=12)
     ax.set_ylabel("Inference Latency (s)", fontsize=12)
-    ax.set_title("RL Generalisation to Unseen Large Topologies (20 nodes)",
-                 fontsize=12)
+    ax.set_title("Generalisation to Unseen Large Topologies (20 nodes)\n"
+                 "(DiSNet/MODNN: inapplicable — exponential path-selection complexity)",
+                 fontsize=11)
     ax.legend(fontsize=10)
     ax.grid(axis="y", alpha=0.3, linestyle="--")
     ax.set_ylim(bottom=0)
@@ -938,6 +958,202 @@ def _plot_large_generalization(labels: list, rl_lats: list, save_dir: Path):
     fig.savefig(path, dpi=200, bbox_inches="tight")
     logger.info("  Saved → %s", path)
     plt.close(fig)
+
+
+def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
+    """Generate publication-quality comparison figures (PDF + PNG).
+
+    Produces 5 plots:
+      1. latency_vs_nodes_paper  – mean ± std line plot with shaded bands
+      2. latency_cdf             – empirical CDF of inference latency
+      3. win_rate                – per-node-count win rate (% RL beats baseline)
+      4. g_vs_nodes              – mean vertical groups (G) chosen vs topology size
+      5. scatter_rl_vs_baselines – RL vs DiSNet / MODNN scatter per network
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.ticker as mticker
+    except ImportError:
+        logger.warning("matplotlib not available – skipping paper plots.")
+        return
+
+    C_RL     = "#1f77b4"
+    C_DISNET = "#2ca02c"
+    C_MODNN  = "#ff7f0e"
+    RC = {
+        "font.size": 11, "axes.titlesize": 12, "axes.labelsize": 11,
+        "xtick.labelsize": 10, "ytick.labelsize": 10, "legend.fontsize": 10,
+        "savefig.dpi": 300, "pdf.fonttype": 42, "ps.fonttype": 42,
+    }
+
+    def _save(fig, name):
+        for ext in ("pdf", "png"):
+            p = save_dir / f"{name}.{ext}"
+            fig.savefig(p, bbox_inches="tight")
+            logger.info("  Saved paper figure → %s", p)
+        plt.close(fig)
+
+    # ── Aggregate per node count ──
+    from collections import defaultdict
+    by_n: Dict[int, Dict] = defaultdict(lambda: {
+        "rl": [], "rl_all": [], "disnet": [], "modnn": [], "g": [],
+    })
+    for rec in small_results.values():
+        n = rec["num_nodes"]
+        by_n[n]["rl"].append(rec["rl_lat_s"])
+        by_n[n]["rl_all"].extend(rec.get("rl_all_lats_s", [rec["rl_lat_s"]]))
+        by_n[n]["g"].append(rec.get("rl_mean_g", float("nan")))
+        if rec["disnet_lat_s"] is not None:
+            by_n[n]["disnet"].append(rec["disnet_lat_s"])
+        if rec["modnn_lat_s"] is not None:
+            by_n[n]["modnn"].append(rec["modnn_lat_s"])
+
+    ns = sorted(by_n.keys())
+
+    # ── 1: Latency vs Nodes (mean ± std shaded bands) ──
+    with plt.rc_context(RC):
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+
+        def _band(ax, xs, key, color, label, marker, ls="-"):
+            means = [np.mean(by_n[n][key]) if by_n[n][key] else np.nan for n in xs]
+            stds  = [np.std(by_n[n][key])  if by_n[n][key] else 0.0   for n in xs]
+            means, stds = np.array(means), np.array(stds)
+            ax.errorbar(xs, means, yerr=stds, marker=marker, ms=7, lw=2,
+                        color=color, label=label, linestyle=ls,
+                        capsize=4, capthick=1.5, elinewidth=1.5)
+            ax.fill_between(xs, np.maximum(means - stds, 0), means + stds,
+                            alpha=0.12, color=color)
+
+        _band(ax, ns, "rl",     C_RL,     "RL Agent", "o")
+        _band(ax, ns, "disnet", C_DISNET, "DiSNet",          "s", ls="--")
+        _band(ax, ns, "modnn",  C_MODNN,  "MODNN",           "D", ls="--")
+        ax.set_xlabel("Number of Nodes")
+        ax.set_ylabel("Inference Latency (s)")
+        ax.set_title("Latency vs. Network Size (mean ± std, 10 topologies per size)")
+        ax.set_xticks(ns)
+        ax.legend()
+        ax.grid(alpha=0.3, linestyle="--")
+        ax.set_ylim(bottom=0)
+        fig.tight_layout()
+        _save(fig, "latency_vs_nodes_paper")
+
+    # ── 2: CDF of latency across all test networks ──
+    all_rl     = [v for n in ns for v in by_n[n]["rl_all"]]
+    all_disnet = [v for n in ns for v in by_n[n]["disnet"]]
+    all_modnn  = [v for n in ns for v in by_n[n]["modnn"]]
+
+    with plt.rc_context(RC):
+        fig, ax = plt.subplots(figsize=(6, 4))
+
+        def _cdf(ax, data, color, label, ls="-"):
+            if not data:
+                return
+            xs = np.sort(data)
+            ys = np.arange(1, len(xs) + 1) / len(xs)
+            ax.step(xs, ys, where="post", color=color, lw=2, label=label, linestyle=ls)
+
+        _cdf(ax, all_rl,     C_RL,     "RL Agent")
+        _cdf(ax, all_disnet, C_DISNET, "DiSNet",          ls="--")
+        _cdf(ax, all_modnn,  C_MODNN,  "MODNN",           ls="--")
+        ax.set_xlabel("Inference Latency (s)")
+        ax.set_ylabel("CDF")
+        ax.set_title("Empirical CDF of Inference Latency")
+        ax.legend()
+        ax.grid(alpha=0.3, linestyle="--")
+        ax.set_xlim(left=0)
+        ax.set_ylim(0, 1.05)
+        fig.tight_layout()
+        _save(fig, "latency_cdf")
+
+    # ── 3: Win rate per node count ──
+    def _win_rate(n, baseline_key):
+        rl_v = by_n[n]["rl"]
+        bl_v = by_n[n][baseline_key]
+        if not rl_v or not bl_v:
+            return float("nan")
+        wins = sum(r < b for r, b in zip(rl_v, bl_v))
+        return 100.0 * wins / min(len(rl_v), len(bl_v))
+
+    wr_d = [_win_rate(n, "disnet") for n in ns]
+    wr_m = [_win_rate(n, "modnn")  for n in ns]
+
+    with plt.rc_context(RC):
+        fig, ax = plt.subplots(figsize=(7, 4))
+        x = np.arange(len(ns))
+        w = 0.35
+        ax.bar(x - w/2, wr_d, w, label="vs DiSNet", color=C_DISNET, edgecolor="k", lw=0.7)
+        ax.bar(x + w/2, wr_m, w, label="vs MODNN",  color=C_MODNN,  edgecolor="k", lw=0.7)
+        ax.axhline(50, color="black", lw=1, linestyle=":", label="50% (break-even)")
+        ax.set_xticks(x)
+        ax.set_xticklabels([str(n) for n in ns])
+        ax.set_xlabel("Number of Nodes")
+        ax.set_ylabel("Win Rate (%)")
+        ax.set_title("RL Agent Win Rate vs. Baselines\n(% of test topologies with lower latency)")
+        ax.set_ylim(0, 105)
+        ax.legend()
+        ax.grid(axis="y", alpha=0.3, linestyle="--")
+        fig.tight_layout()
+        _save(fig, "win_rate")
+
+    # ── 4: Mean G chosen vs node count ──
+    mean_g = [np.nanmean(by_n[n]["g"]) if by_n[n]["g"] else np.nan for n in ns]
+    std_g  = [np.nanstd(by_n[n]["g"])  if by_n[n]["g"] else 0.0    for n in ns]
+
+    with plt.rc_context(RC):
+        fig, ax = plt.subplots(figsize=(6, 4))
+        ax.bar(ns, mean_g, yerr=std_g, color=C_RL, edgecolor="k", lw=0.7,
+               capsize=4, error_kw={"lw": 1.5}, label="RL Agent", zorder=3)
+        # DiSNet always uses G=4; MODNN does not use vertical splitting
+        ax.axhline(4, color=C_DISNET, lw=2, linestyle="--", label="DiSNet (fixed G=4)")
+        ax.set_xlabel("Number of Nodes")
+        ax.set_ylabel("Vertical Groups (G)")
+        ax.set_title("Topology-Aware Splitting: Groups Chosen vs. Network Size")
+        ax.set_xticks(ns)
+        ax.set_ylim(bottom=0)
+        ax.yaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+        ax.legend()
+        ax.grid(axis="y", alpha=0.3, linestyle="--")
+        fig.tight_layout()
+        _save(fig, "g_vs_nodes")
+
+    # ── 5: Scatter RL vs DiSNet / MODNN per network ──
+    pairs_d = [(rec["rl_lat_s"], rec["disnet_lat_s"], rec["num_nodes"])
+               for rec in small_results.values() if rec["disnet_lat_s"] is not None]
+    pairs_m = [(rec["rl_lat_s"], rec["modnn_lat_s"],  rec["num_nodes"])
+               for rec in small_results.values() if rec["modnn_lat_s"]  is not None]
+
+    if pairs_d or pairs_m:
+        with plt.rc_context(RC):
+            fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
+            for ax_s, pairs, bl_label in [
+                (axes[0], pairs_d, "DiSNet"),
+                (axes[1], pairs_m, "MODNN"),
+            ]:
+                if not pairs:
+                    ax_s.set_visible(False)
+                    continue
+                rl_v, bl_v, nn_v = zip(*pairs)
+                all_v = list(rl_v) + list(bl_v)
+                lo, hi = min(all_v) * 0.9, max(all_v) * 1.1
+                sc = ax_s.scatter(bl_v, rl_v, c=nn_v, cmap="viridis",
+                                  s=60, zorder=3, edgecolors="k", lw=0.5)
+                ax_s.plot([lo, hi], [lo, hi], "k--", lw=1, alpha=0.6, label="Equal latency")
+                ax_s.fill_between([lo, hi], [lo, lo], [hi, hi],
+                                  alpha=0.04, color="green")
+                ax_s.set_xlabel(f"{bl_label} Latency (s)")
+                ax_s.set_ylabel("RL Agent Latency (s)")
+                ax_s.set_title(f"RL vs {bl_label}\n(below diagonal = RL wins)")
+                ax_s.set_xlim(lo, hi)
+                ax_s.set_ylim(lo, hi)
+                ax_s.legend(fontsize=9)
+                ax_s.grid(alpha=0.3, linestyle="--")
+                plt.colorbar(sc, ax=ax_s, label="Num Nodes")
+            fig.suptitle("RL Agent vs. Baselines — Per Test Topology",
+                         fontweight="bold")
+            fig.tight_layout()
+            _save(fig, "scatter_rl_vs_baselines")
 
 
 # ─────────────────────────────────────────────────

@@ -48,7 +48,22 @@ Observation blocks
                     normalised by the network maximum.
                     → MAX_NODES × 2 = 40 dims
 
-Total (default): 12 + 8 + 5 + 12 + 15 + 60 + 190 + 40 = 342 dims
+9. Layer split costs – activation_size at each of the NUM_LAYERS=21 possible
+                    split boundaries, normalised to [0, 1] by the maximum.
+                    Teaches the agent to prefer splitting after MaxPool layers
+                    (small activation → cheap transfer) over splitting after
+                    Conv layers (large activation → expensive transfer).
+                    → NUM_LAYERS = 21 dims
+
+10. Bottleneck BW   – pairwise min-path-bandwidth upper triangle, same layout as
+                    Block 7 adjacency. Entry (i,j) = min bandwidth on the
+                    shortest path between nodes i and j, normalised by
+                    BW_NORM_SCALE. Low values directly flag worker pairs that
+                    are risky to place on opposite sides of a group boundary,
+                    e.g. nodes 1 and 4 connected via a 16 Mbit/s link.
+                    → MAX_NODES*(MAX_NODES-1)//2 = 190 dims
+
+Total (default): 12 + 8 + 5 + 12 + 15 + 60 + 190 + 40 + 21 + 190 = 553 dims
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -75,14 +90,15 @@ MODEL_FEAT_DIM  = 2          # cumulative_flops, activation_size per group
 # "5 sizes × 3 topologies" and caused memorisation, not generalisation).
 TOPO_STRUCT_DIM = 15        # structural feature vector size for Block 5
 
-NODE_STAT_DIM  = _N_STATS * _NODE_FEATS                     # 12
-LINK_STAT_DIM  = _N_STATS * _LINK_FEATS                     # 8
-TOPO_META_DIM  = 5                                          # num_nodes_norm, density, deg×3
-MODEL_DIM      = MAX_GROUPS * MODEL_FEAT_DIM                # 12
-PER_NODE_DIM   = MAX_NODES * _NODE_FEATS                    # 60  (padded per-node feats)
-ADJ_DIM        = MAX_NODES * (MAX_NODES - 1) // 2          # 190 (upper-triangle adjacency)
-# Block 8: per-node path-membership flag + hub-candidate score (× 2)
-PATH_HUB_DIM   = MAX_NODES * 2                             # 40
+NODE_STAT_DIM        = _N_STATS * _NODE_FEATS                # 12
+LINK_STAT_DIM        = _N_STATS * _LINK_FEATS                # 8
+TOPO_META_DIM        = 5                                     # num_nodes_norm, density, deg×3
+MODEL_DIM            = MAX_GROUPS * MODEL_FEAT_DIM           # 12
+PER_NODE_DIM         = MAX_NODES * _NODE_FEATS               # 60  (padded per-node feats)
+ADJ_DIM              = MAX_NODES * (MAX_NODES - 1) // 2     # 190 (upper-triangle adjacency)
+PATH_HUB_DIM         = MAX_NODES * 2                        # 40  (Block 8)
+LAYER_SPLIT_COST_DIM = 21                                    # 21  (Block 9: one per VGG-16 layer)
+BOTTLENECK_BW_DIM    = MAX_NODES * (MAX_NODES - 1) // 2     # 190 (Block 10: pairwise min-path-BW)
 
 
 def state_dim(max_groups: int = MAX_GROUPS) -> int:
@@ -95,7 +111,9 @@ def state_dim(max_groups: int = MAX_GROUPS) -> int:
         + TOPO_STRUCT_DIM
         + PER_NODE_DIM
         + ADJ_DIM
-        + PATH_HUB_DIM   # Block 8: path membership + hub-candidate score
+        + PATH_HUB_DIM
+        + LAYER_SPLIT_COST_DIM   # Block 9: per-layer split costs
+        + BOTTLENECK_BW_DIM      # Block 10: pairwise min-path-bandwidth
     )
 
 
@@ -490,6 +508,76 @@ def _encode_topo_structural(
     return np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0)
 
 
+def encode_layer_split_costs(layer_profiles: List[Dict]) -> np.ndarray:
+    """
+    Block 9: Per-layer activation size normalised to [0, 1].
+
+    The value at index i represents the transfer cost if a group boundary is
+    placed after layer i+1 (i.e., the feature map that must be sent to the
+    next group).  Low values (after MaxPool layers) are cheap split points;
+    high values (after Conv layers with large spatial output) are expensive.
+
+    Shape: (LAYER_SPLIT_COST_DIM,) = (21,)
+    """
+    costs = np.array(
+        [float(lp.get("activation_size", 0)) for lp in layer_profiles],
+        dtype=np.float32,
+    )
+    max_cost = costs.max() if costs.max() > 0 else 1.0
+    return (costs / max_cost).astype(np.float32)
+
+
+def encode_bottleneck_bw(
+    link_profiles: Dict,
+    max_nodes: int = MAX_NODES,
+) -> np.ndarray:
+    """
+    Block 10: Pairwise min-path-bandwidth upper triangle.
+
+    Entry (i, j) = minimum bandwidth along the shortest path between nodes
+    i and j, normalised by BW_NORM_SCALE.  Uses the same upper-triangle
+    layout as Block 7 (adjacency), so the agent can directly compare
+    connectivity and bandwidth risk for each worker pair.
+
+    A low value (e.g. 0.08 for a 16 Mbit/s bottleneck) tells the agent:
+    "placing nodes i and j on opposite sides of a group boundary will cause
+    catastrophic feature-map transfer times."
+
+    Shape: (MAX_NODES*(MAX_NODES-1)//2,) = (BOTTLENECK_BW_DIM,) = (190,)
+    """
+    import networkx as nx
+
+    bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
+    n   = bw.shape[0]
+
+    # Build weighted graph (weight = bandwidth)
+    G = nx.Graph()
+    for i in range(n):
+        G.add_node(i)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if bw[i, j] > BW_CONNECTED_THRESHOLD:
+                G.add_edge(i, j, weight=float(bw[i, j]))
+
+    # For each pair, find max-bandwidth path (maximise minimum edge weight)
+    # networkx.maximum_spanning_tree gives the path that maximises min edge BW
+    padded = np.zeros((max_nodes, max_nodes), dtype=np.float32)
+    for i in range(min(n, max_nodes)):
+        for j in range(i + 1, min(n, max_nodes)):
+            try:
+                # Shortest path weighted by inverse BW → bottleneck = min BW on path
+                path = nx.shortest_path(G, i, j, weight=None)  # fewest hops
+                min_bw = min(
+                    bw[path[k], path[k + 1]] for k in range(len(path) - 1)
+                ) if len(path) > 1 else bw[i, j]
+                padded[i, j] = float(min_bw) / BW_NORM_SCALE
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                padded[i, j] = 0.0  # unreachable → worst case
+
+    rows, cols = np.triu_indices(max_nodes, k=1)
+    return padded[rows, cols].astype(np.float32)
+
+
 # ─────────────────────────────────────────────────────
 # Full state encoder
 # ─────────────────────────────────────────────────────
@@ -564,6 +652,18 @@ def encode_state(
         graph=graph, src_node=src_node, dst_node=dst_node,
     )
 
+    # ── Block 9: per-layer split costs ──
+    # Normalised activation size at each of the 21 VGG-16 layer boundaries.
+    # Teaches the agent to prefer splitting after MaxPool layers where the
+    # feature map is smallest (cheap inter-group transfer).
+    split_costs = encode_layer_split_costs(layer_profiles)
+
+    # ── Block 10: pairwise min-path-bandwidth ──
+    # Upper-triangle matrix (same layout as Block 7 adjacency).
+    # Low values directly identify worker pairs that are risky to place on
+    # opposite sides of a group boundary due to bandwidth-bottleneck paths.
+    bottleneck_bw = encode_bottleneck_bw(link_profiles, _max_n)
+
     return np.concatenate([
         node_stats,
         link_stats,
@@ -573,6 +673,8 @@ def encode_state(
         per_node,
         adj_feats,
         path_hub,
+        split_costs,
+        bottleneck_bw,
     ]).astype(np.float32)
 
 

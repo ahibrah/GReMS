@@ -31,7 +31,7 @@ CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 BEST_MODEL_PATH = CHECKPOINT_DIR / "ppo_best.pt"
 
 # Variable-topology networks checkpoint (separate from DiSNet checkpoint)
-VARIABLE_NET_CHECKPOINT_DIR = CHECKPOINT_DIR / "variable_networks"
+VARIABLE_NET_CHECKPOINT_DIR = CHECKPOINT_DIR / "variable_networks_gnn"
 VARIABLE_NET_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 VARIABLE_NET_BEST_PATH = VARIABLE_NET_CHECKPOINT_DIR / "ppo_best.pt"
 VARIABLE_NET_FINAL_PATH = VARIABLE_NET_CHECKPOINT_DIR / "ppo_final.pt"
@@ -249,7 +249,7 @@ CONNECTIVITY_PENALTY_BETA = 30.0   # penalty per disconnected hub-worker pair �
 # Low early → allows G=3/4 exploration; high late → enforces robustness.
 CONN_PENALTY_START        = 5.0        # very low: G=3+ exploration in early rollouts
 CONN_PENALTY_END          = 50.0       # high: strong robustness enforcement at convergence
-CONN_PENALTY_WARMUP_STEPS = 1_000_000  # ramp over first 1M of ~5M total steps
+CONN_PENALTY_WARMUP_STEPS = 500_000    # GNN finds connected plans faster; halved from 1M
 MIN_DISTINCT_NODES = 2          # hub + at least 1 worker always required
 # SINGLE_NODE_PENALTY must exceed the latency advantage of hub-only.
 # Best hub-only (lat≈7ms): base=-9.7, so total=-9.7-P-26.2.
@@ -288,14 +288,14 @@ PPO_LR = 3e-4                   # initial learning rate (annealed linearly to 0)
 PPO_GAMMA = 1.0                 # discount (1.0 for one-step episodes)
 PPO_GAE_LAMBDA = 1.0            # GAE lambda (unused in one-step, kept for generality)
 PPO_CLIP_EPS = 0.2              # clipping epsilon
-PPO_ENTROPY_COEFF = 0.12         # entropy bonus — high to prevent premature policy collapse
-                                 # and force exploration across topology-diverse training
+PPO_ENTROPY_COEFF = 0.06         # GNN structural features prevent collapse without aggressive entropy;
+                                 # 0.12 was MLP-specific fix for G=2 local-optimum
 PPO_VALUE_COEFF = 0.5           # value loss weight
 PPO_MAX_GRAD_NORM = 0.5         # gradient clipping
 PPO_EPOCHS = 4                  # update epochs per rollout
-PPO_BATCH_SIZE = 128            # mini-batch size
+PPO_BATCH_SIZE = 512            # larger batches → more topology diversity per GNN gradient step
 NUM_ROLLOUT_STEPS = 512         # steps collected per rollout
-TOTAL_TIMESTEPS = 5_000_000     # total training steps (increased for 400-network diversity)
+TOTAL_TIMESTEPS = 6_000_000     # total training steps (increased for 553-dim obs + 400-network diversity)
 
 # ──────────────────────────────────────────────
 # Training

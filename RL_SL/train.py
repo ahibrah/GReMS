@@ -41,7 +41,8 @@ from config import (
     CONN_PENALTY_WARMUP_STEPS,
 )
 from environment import SplitEnv
-from model import ActorCritic
+# model.py (MLP) is kept for reference only; GNN is the active architecture.
+from gnn_model import build_model
 from utils import set_seed, setup_logging
 
 logger = setup_logging("train", log_file="train.log")
@@ -102,7 +103,7 @@ class RolloutBuffer:
 # ─────────────────────────────────────────────────
 
 def ppo_update(
-    ac: ActorCritic,
+    ac: nn.Module,
     optimizer: optim.Optimizer,
     obs: torch.Tensor,
     actions: torch.Tensor,
@@ -191,7 +192,7 @@ def train(
     best_model_path: str = "",
     final_model_path: str = "",
     resume_path: str = "",
-) -> ActorCritic:
+) -> nn.Module:
     """Train the PPO agent. Pass --variable-networks or --all-networks; saves best checkpoint."""
     set_seed(seed)
 
@@ -284,7 +285,9 @@ def train(
 
     # ── Model ──
     obs_d = ref_env.observation_space.shape[0]
-    ac = ActorCritic(obs_d, ref_env.spec_action).to(device)
+    ac = build_model(obs_d, ref_env.spec_action).to(device)
+    logger.info("Model: GNNActorCritic  obs_dim=%d  params=%d",
+                obs_d, sum(p.numel() for p in ac.parameters() if p.requires_grad))
     optimizer = optim.Adam(ac.parameters(), lr=lr)
 
     buffer = RolloutBuffer()
@@ -544,6 +547,7 @@ def train(
                 "global_step":  global_step,
                 "rollout_count": rollout_count,
                 "best_reward":  best_reward,
+                "model_arch":   "gnn",
             }, latest_path)
 
     # Final save

@@ -14,7 +14,7 @@
 #
 #   1. Network dataset:  400 train (50×8 sizes: 3-10) + 80 test (10×8) + 10 test-20n
 #   2. Reward landscape: uncapped vsplit_bonus, higher diversity_penalty (12), NODE_UTIL=3
-#   3. Exploration:      entropy_coeff 0.05→0.12, clip_eps 0.15
+#   3. Exploration:      entropy_coeff 0.06 (GNN; was 0.12 MLP), clip_eps 0.15
 #   4. State encoding:   network-ID one-hot → structural graph features (no memorisation)
 #   5. Scale:            5 M steps (vs 3 M), 32 GB RAM for 400 envs
 
@@ -31,10 +31,10 @@ cd /work/projects/ahibrahim/DiSNet
 source Split_Learning_linux/bin/activate
 cd RL_SL
 
-RUN_TAG="varnet-v4-$(date +%Y%m%d-%H%M)"
-BEST_REL="variable_networks_v2/${RUN_TAG}_best.pt"
-FINAL_REL="variable_networks_v2/${RUN_TAG}_final.pt"
-LATEST_CKPT="checkpoints/variable_networks_v2/ppo_latest.pt"
+RUN_TAG="varnet-gnn-$(date +%Y%m%d-%H%M)"
+BEST_REL="variable_networks_gnn/${RUN_TAG}_best.pt"
+FINAL_REL="variable_networks_gnn/${RUN_TAG}_final.pt"
+LATEST_CKPT="checkpoints/variable_networks_gnn/ppo_latest.pt"
 
 echo "Training run tag: ${RUN_TAG}"
 echo "Best checkpoint: checkpoints/${BEST_REL}"
@@ -73,9 +73,9 @@ echo "  Test  networks: $(ls variable_networks/varnet_*nodes_test_*.txt 2>/dev/n
 echo ""
 echo "======================================================================"
 echo "Step 1: Train PPO (v3) on variable topologies"
-echo "  - timesteps:    5,000,000"
+echo "  - timesteps:    6,000,000"
 echo "  - lr:           2e-4"
-echo "  - entropy:      0.12  (up from 0.06 to prevent premature collapse)"
+echo "  - entropy:      0.06  (reduced from 0.12; GNN structural features prevent collapse)"
 echo "  - clip-eps:     0.15"
 echo "  - vsplit_bonus: uncapped (was capped at 2 extra groups)"
 echo "  - diversity_p:  12.0  (was 5.0)"
@@ -83,13 +83,13 @@ echo "  - state:        structural graph features (not network-ID one-hot)"
 echo "======================================================================"
 python3 train.py \
     --variable-networks \
-    --timesteps 5000000 \
+    --timesteps 6000000 \
     --rollout 512 \
     --lr 2e-4 \
     --seed 42 \
     --device cuda \
     --offline \
-    --entropy-coeff 0.12 \
+    --entropy-coeff 0.06 \
     --clip-eps 0.15 \
     --best-model-path "${BEST_REL}" \
     --final-model-path "${FINAL_REL}" \

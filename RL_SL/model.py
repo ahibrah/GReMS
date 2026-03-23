@@ -1,4 +1,10 @@
 """
+model.py – MLP PPO Actor-Critic (REFERENCE ONLY — superseded by gnn_model.py).
+
+NOTE: This file is kept for comparison purposes.
+      Training and evaluation now use GNNActorCritic from gnn_model.py.
+      Do not import ActorCritic from this file in new code.
+----------------------------------------------------------------------
 model.py – PPO Actor-Critic with discrete (MultiDiscrete) action heads.
 
 Architecture
