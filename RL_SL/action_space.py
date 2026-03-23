@@ -341,6 +341,8 @@ def decode_action(
     # raw_action[0] ∈ {0, …, num_groups_nvec-1}  maps to  {min_groups, …, max_groups}
     num_active_groups = int(raw_action[0]) + spec.min_groups
     num_active_groups = int(np.clip(num_active_groups, spec.min_groups, spec.max_groups))
+    # Never use more groups than there are nodes — extra groups add overhead with no benefit
+    num_active_groups = min(num_active_groups, spec.num_nodes)
 
     offset  = spec.num_groups_dim          # 1
     v_end   = offset + spec.vertical_dim
