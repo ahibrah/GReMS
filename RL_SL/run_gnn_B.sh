@@ -3,8 +3,8 @@
 #SBATCH --output=logs/slurm_gnn_B_%j.out
 #SBATCH --error=logs/slurm_gnn_B_%j.err
 #SBATCH --ntasks=1
-#SBATCH --partition=disco.all
-#SBATCH --gpus=geforce_rtx_3090:1
+#SBATCH --partition=disco.low
+#SBATCH --gres=gpu:titan_rtx:1
 #SBATCH --mem=32G
 #SBATCH --time=48:00:00
 
