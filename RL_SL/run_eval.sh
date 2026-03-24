@@ -3,17 +3,14 @@
 #SBATCH --output=logs/slurm_eval_%j.out
 #SBATCH --error=logs/slurm_eval_%j.err
 #SBATCH --ntasks=1
-#SBATCH --account=projects
+#SBATCH --partition=disco.med
+#SBATCH --gres=gpu:1
 #SBATCH --mem=8G
 #SBATCH --time=02:00:00
 
-# Evaluate the best saved checkpoint on unseen 20-node topologies.
-# Compares RL agent vs DiSNet (live) vs MODNN (live).
-#
-# We evaluate on CPU intentionally: IoT devices have no GPU, so CPU timing
-# yields realistic inference-time estimates without needing DEVICE_PACE_RATE
-# to bridge the gap.  Both the RL agent and DiSNet baseline are timed on the
-# same CPU, so the comparison remains fair.
+# Evaluate GNN-B and GNN-C best checkpoints on:
+#   Phase 1 – variable-topology TEST graphs (3-10 nodes seen + 20-node OOD)
+#   Phase 2 – original fixed DiSNet networks
 #
 # Submit:  sbatch run_eval.sh
 
@@ -25,45 +22,84 @@ echo "Start:     $(date)"
 echo "======================================================================"
 
 set -e
-cd /work/projects/ahibrahim/DiSNet
-source Split_Learning_linux/bin/activate
+
+cd ~/DiSNet
+
+eval "$(/itet-stor/$USER/net_scratch/conda/bin/conda shell.bash hook)"
+conda activate RL_SL
+
 
 echo "Python:  $(python3 --version)"
-python3 -c "import torch; print(f'PyTorch: {torch.__version__}  CUDA available but not used for timing')"
+python3 -c "import torch; print(f'PyTorch: {torch.__version__}')"
 
 cd RL_SL
+mkdir -p logs
 
-echo ""
-BEST_CKPT="checkpoints/variable_networks_v2/varnet-v4-20260313-1935_best.pt"
+CKPT_B="checkpoints/variable_networks_gnn/varnet-gnn-B-20260324-0008_best.pt"
+CKPT_C="checkpoints/variable_networks_gnn/varnet-gnn-C-20260324-0008_best.pt"
 
+# ──────────────────────────────────────────────────────────────────────────────
 echo ""
 echo "======================================================================"
-echo "Phase 1: Evaluate on variable-topology TEST graphs (3-10 + 20 nodes)"
-echo "  Checkpoint: ${BEST_CKPT}"
+echo "Phase 1a: GNN-B  – variable-topology TEST graphs (3-10 nodes + 20-node OOD)"
+echo "  Checkpoint: ${CKPT_B}"
 echo "======================================================================"
 python3 evaluate.py \
     --variable-networks \
-    --model "${BEST_CKPT}" \
+    --model "${CKPT_B}" \
     --episodes 100 \
     --verbose \
-    --device cpu \
-    --offline
+    --device cuda \
+    --offline \
+    --plot-dir plots/variable_networks_gnn_B
 
+# ──────────────────────────────────────────────────────────────────────────────
 echo ""
 echo "======================================================================"
-echo "Phase 2: Evaluate on original DiSNet networks"
-echo "  Checkpoint: ${BEST_CKPT}"
+echo "Phase 1b: GNN-C  – variable-topology TEST graphs (3-10 nodes + 20-node OOD)"
+echo "  Checkpoint: ${CKPT_C}"
+echo "======================================================================"
+python3 evaluate.py \
+    --variable-networks \
+    --model "${CKPT_C}" \
+    --episodes 100 \
+    --verbose \
+    --device cuda \
+    --offline \
+    --plot-dir plots/variable_networks_gnn_C
+
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "======================================================================"
+echo "Phase 2a: GNN-B  – original DiSNet networks"
+echo "  Checkpoint: ${CKPT_B}"
 echo "======================================================================"
 python3 evaluate.py \
     --all-networks \
-    --model "${BEST_CKPT}" \
+    --model "${CKPT_B}" \
     --episodes 100 \
     --verbose \
-    --device cpu \
-    --plot-dir plots/disnet_networks
+    --device cuda \
+    --offline \
+    --plot-dir plots/disnet_networks_gnn_B
 
+# ──────────────────────────────────────────────────────────────────────────────
 echo ""
-echo "Plots saved to: plots/variable_networks/ and plots/disnet_networks/"
+echo "======================================================================"
+echo "Phase 2b: GNN-C  – original DiSNet networks"
+echo "  Checkpoint: ${CKPT_C}"
+echo "======================================================================"
+python3 evaluate.py \
+    --all-networks \
+    --model "${CKPT_C}" \
+    --episodes 100 \
+    --verbose \
+    --device cuda \
+    --offline \
+    --plot-dir plots/disnet_networks_gnn_C
+
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
 echo "======================================================================"
 echo "Eval completed at: $(date)"
 echo "======================================================================"
