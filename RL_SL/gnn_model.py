@@ -237,15 +237,26 @@ class PhysicalNetworkGNN(nn.Module):
         self,
         node_feats: torch.Tensor,
         bw_adj:     torch.Tensor,
+        node_mask:  torch.Tensor = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         node_feats : (B, N, node_feat_dim)
         bw_adj     : (B, N, N)  BW-weighted adjacency (0 if no edge)
+        node_mask  : (B, N) bool  True = real node, False = padding
+                     If provided, graph_emb is averaged over real nodes only.
+                     Without masking, padded near-zero embeddings dilute the
+                     graph embedding (e.g. 50% dilution for a 10-node graph
+                     padded to MAX_NODES=20).
         """
         h = self.input_proj(node_feats)   # (B, N, hidden)
         for layer in self.layers:
             h = layer(h, bw_adj)
-        graph_emb = h.mean(dim=1)         # (B, hidden) — mean pool over nodes
+        if node_mask is not None:
+            mask_f    = node_mask.unsqueeze(-1).float()          # (B, N, 1)
+            graph_emb = (h * mask_f).sum(dim=1) \
+                        / mask_f.sum(dim=1).clamp(min=1.0)       # (B, hidden)
+        else:
+            graph_emb = h.mean(dim=1)
         return h, graph_emb
 
 
@@ -283,7 +294,7 @@ class GNNActorCritic(nn.Module):
     obs_dim        : int   – ignored; kept for API parity with ActorCritic
     spec           : ActionSpec
     gnn_hidden     : int   – per-node embedding dimension  (default 128)
-    gnn_layers     : int   – number of GraphSAGE layers    (default 2)
+    gnn_layers     : int   – number of GraphSAGE layers    (default 3)
     model_hidden   : int   – DNN model encoder output dim  (default 64)
     context_hidden : int   – shared context dimension      (default 256)
     """
@@ -293,7 +304,7 @@ class GNNActorCritic(nn.Module):
         obs_dim:        int,                          # API compat — not used
         spec:           ActionSpec = DEFAULT_SPEC,
         gnn_hidden:     int = 128,
-        gnn_layers:     int = 2,
+        gnn_layers:     int = 3,
         model_hidden:   int = 64,
         context_hidden: int = 256,
     ):
@@ -380,8 +391,10 @@ class GNNActorCritic(nn.Module):
         parsed = _parse_obs(obs)
         B      = parsed["global_feats"].shape[0]
 
-        # ── GNN: per-node embeddings + graph embedding ──
-        node_emb, graph_emb = self.gnn(parsed["node_feats"], parsed["bw_adj"])
+        # ── GNN: per-node embeddings + graph embedding (masked over real nodes) ──
+        node_emb, graph_emb = self.gnn(
+            parsed["node_feats"], parsed["bw_adj"], parsed["node_mask"]
+        )
         # node_emb: (B, MAX_NODES, gnn_hidden)
         # graph_emb: (B, gnn_hidden)
 

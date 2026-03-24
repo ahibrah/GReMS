@@ -1,6 +1,7 @@
 """generate_variable_networks.py – Create random connected graphs for RL training/evaluation."""
 
 import argparse
+import math
 import pickle
 import random
 from pathlib import Path
@@ -16,21 +17,34 @@ NETWORKS_DIR.mkdir(parents=True, exist_ok=True)
 # ──────────────────────────────────────────────────────────────────
 # Network generation parameters  (follow DiSNet conventions)
 # ──────────────────────────────────────────────────────────────────
-# Edge bandwidth in Mbit/s.
-# Original DiSNet paper networks use 10–50 Mbit/s (IoT-realistic).
-# Splitting is forced not by high BW but by MAX_LAYERS_PER_NODE (RAM limit)
-# + DEVICE_PACE_RATE=10 (slow IoT compute).  Low BW matches the real scenario.
-BW_RANGE = (10, 200)
+# Edge bandwidth in Mbit/s — log-uniform sampling over (BW_MIN, BW_MAX).
+# Log-uniform gives equal probability mass per decade, covering:
+#   5–15 Mbit/s  : congested WiFi / poor signal (IoT-realistic low end)
+#  15–50 Mbit/s  : typical indoor IoT WiFi (DiSNet paper uses 15 Mbit/s)
+#  50–200 Mbit/s : good WiFi / near-LAN conditions (Jetson Nano 802.11ac)
+# Uniform sampling over (10, 200) put 15 Mbit/s in the bottom 3% of
+# training samples; log-uniform puts it near the 20th percentile.
+BW_RANGE = (5, 200)
 
-# Node computational capacity (comp_rate = node weight in DiSNet)
+# Node computational capacity (comp_rate = node weight in DiSNet).
+# COMP_RANGE is the full range used for colormap normalisation.
+# Hub and worker nodes are drawn from separate sub-ranges (see generator).
 COMP_RANGE = (1, 10)
+HUB_COMP_RANGE    = (5, 10)  # gateway / edge-server: higher compute capacity
+WORKER_COMP_RANGE = (1, 6)   # IoT worker nodes: resource-constrained
 
 # Default topology sizes and how many of each to generate
 DEFAULT_SIZES = [3, 4, 5, 6, 7, 8, 9, 10, 20]
 DEFAULT_PER_SIZE = 50         # 50 distinct random topologies per size
 
-# Edge density: min edges = n-1 (spanning tree), max = n*(n-1)/2 * density
-EDGE_DENSITY = 0.5            # ~50% of possible edges
+# Barabási-Albert attachment parameter m: each new node attaches to m
+# existing nodes (chosen proportionally to degree).  m=2 produces
+# hub-and-spoke-like scale-free graphs that resemble real IoT WiFi
+# topologies where a few gateway nodes are highly connected.
+# EDGE_DENSITY is kept for API compatibility but is no longer used;
+# BA with m=2 yields ~3–3.5 average degree for n≥6 (realistic sparsity).
+BA_M = 2
+EDGE_DENSITY = 0.35  # superseded by BA_M; kept for backward compatibility
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -41,38 +55,61 @@ def generate_random_connected_graph(
     n: int,
     bw_range: tuple = BW_RANGE,
     comp_range: tuple = COMP_RANGE,
-    edge_density: float = EDGE_DENSITY,
+    edge_density: float = EDGE_DENSITY,  # unused; kept for API compatibility
     rng: random.Random = None,
 ) -> nx.Graph:
-    """Random connected graph with n nodes; node/edge weights follow DiSNet conventions."""
+    """Barabási-Albert IoT graph with n nodes.
+
+    Topology
+    --------
+    Uses preferential attachment (BA model, m=min(2, n-1)) so that one or
+    two nodes naturally accumulate high degree — mirroring a real IoT
+    deployment where a gateway / edge server is the connectivity hub.
+
+    Node compute
+    ------------
+    The highest-degree node (hub candidate) is assigned compute from
+    HUB_COMP_RANGE (5–10); all other nodes from WORKER_COMP_RANGE (1–6).
+    Ties in degree are broken by node index.
+
+    Link bandwidth
+    --------------
+    Log-uniform sampling over bw_range so that low-BW conditions (5–15
+    Mbit/s, typical congested IoT WiFi) receive proportional training
+    coverage alongside good-WiFi / near-LAN conditions (50–200 Mbit/s).
+    """
     if rng is None:
         rng = random
 
+    # ── BA topology (connectivity guaranteed by construction) ──
+    m = min(BA_M, n - 1)
+    ba_seed = rng.randint(0, 2**31)
+    G_ba = nx.barabasi_albert_graph(n, m, seed=ba_seed)
+
     G = nx.Graph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(G_ba.edges())
+
+    # ── Hub node: highest degree → high compute (gateway role) ──
+    degrees = dict(G.degree())
+    hub_node = max(range(n), key=lambda i: (degrees[i], i))
+
+    hub_lo,  hub_hi  = HUB_COMP_RANGE
+    wkr_lo,  wkr_hi  = WORKER_COMP_RANGE
     for i in range(n):
-        G.add_node(i, weight=rng.randint(*comp_range))
+        if i == hub_node:
+            G.nodes[i]["weight"] = rng.randint(hub_lo, hub_hi)
+        else:
+            G.nodes[i]["weight"] = rng.randint(wkr_lo, wkr_hi)
 
-    # Guarantee connectivity: random spanning chain (shuffle nodes, link consecutive pairs)
-    nodes = list(range(n))
-    rng.shuffle(nodes)
-    for i in range(n - 1):
-        u, v = nodes[i], nodes[i + 1]
-        bw = rng.randint(*bw_range)
-        G.add_edge(u, v, weight=bw)
+    # ── Log-uniform BW: equal probability mass per decade ──
+    log_lo = math.log(bw_range[0])
+    log_hi = math.log(bw_range[1])
+    for u, v in G.edges():
+        bw = int(math.exp(rng.uniform(log_lo, log_hi)))
+        G[u][v]["weight"] = bw
 
-    # Add extra edges based on density
-    max_edges = n * (n - 1) // 2
-    target_extra = int(max_edges * edge_density) - (n - 1)
-    target_extra = max(0, target_extra)
-
-    all_pairs = [(u, v) for u in range(n) for v in range(u + 1, n)
-                 if not G.has_edge(u, v)]
-    rng.shuffle(all_pairs)
-    for u, v in all_pairs[:target_extra]:
-        bw = rng.randint(*bw_range)
-        G.add_edge(u, v, weight=bw)
-
-    assert nx.is_connected(G), "Graph is not connected!"
+    assert nx.is_connected(G), "BA graph unexpectedly disconnected!"
     return G
 
 

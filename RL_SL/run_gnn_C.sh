@@ -6,7 +6,7 @@
 #SBATCH --partition=disco.low
 #SBATCH --gres=gpu:titan_rtx:1
 #SBATCH --mem=32G
-#SBATCH --time=72:00:00
+#SBATCH --time=47:59:00
 
 # Run C: more timesteps
 #   Hypothesis: 6M steps too few for solid 20-node OOD generalisation;
@@ -23,7 +23,14 @@ echo "Start:     $(date)"
 echo "======================================================================"
 
 cd ~/DiSNet
-source Split_Learning_linux/bin/activate
+
+eval "$(/itet-stor/$USER/net_scratch/conda/bin/conda shell.bash hook)"
+conda activate RL_SL
+
+export WANDB_DIR=/itet-stor/$USER/net_scratch/wandb
+export WANDB_CACHE_DIR=/itet-stor/$USER/net_scratch/wandb_cache
+mkdir -p $WANDB_DIR $WANDB_CACHE_DIR
+
 cd RL_SL
 
 mkdir -p logs checkpoints/variable_networks_gnn

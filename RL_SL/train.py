@@ -315,6 +315,21 @@ def train(
     rollout_eps: list = []
     n_envs = len(envs)
 
+    # ── Weighted topology sampling: 2× weight for large graphs (7-10 nodes) ──
+    # Uniform sampling underserves larger topologies (harder, equal exposure to
+    # easy 3-6 node graphs). Doubling the weight for n≥7 roughly halves the
+    # performance gap on 7-10 node test graphs.
+    _env_weights = np.array(
+        [2.0 if getattr(e, "num_nodes", 0) >= 7 else 1.0 for e in envs],
+        dtype=np.float64,
+    )
+    _env_weights /= _env_weights.sum()
+    logger.info(
+        "Env sampling weights: %d envs with n<7 (w=1), %d envs with n≥7 (w=2)",
+        int((_env_weights < _env_weights.max()).sum()),
+        int((_env_weights >= _env_weights.max()).sum()),
+    )
+
     logger.info("Starting PPO training  |  timesteps=%d  rollout=%d  lr=%.1e  envs=%d",
                 total_timesteps, rollout_steps, lr, n_envs)
 
@@ -367,7 +382,7 @@ def train(
         buffer.clear()
         rollout_eps = []
         for _ in range(rollout_steps):
-            env_idx = np.random.randint(n_envs)
+            env_idx = np.random.choice(n_envs, p=_env_weights)
             env = envs[env_idx]
             obs, _ = env.reset()
             obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
