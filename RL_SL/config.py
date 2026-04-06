@@ -193,7 +193,6 @@ DISNET_GRAPH_PATH = DISNET_GRAPH_PATHS[0]   # default (backward compat)
 # DISNET_BW_CAP: ceiling applied when loading any network topology.
 # Must be ≥ BW_RANGE upper bound in generate_variable_networks.py.
 # At ~1 300 Mbit/s horizontal splitting starts to beat hub-only for
-# VGG16 in a star topology; 10 000 Mbit/s is the upper training cap.
 DISNET_BW_CAP = 200.0      # Mbit/s – matches BW_RANGE upper bound
 
 # DISNET_PAPER_BW_CAP: bandwidth cap used in the original DiSNet paper

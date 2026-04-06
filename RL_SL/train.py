@@ -184,14 +184,17 @@ def train(
     use_offline_profiles: bool = False,
     all_networks: bool = False,
     variable_networks: bool = False,
+    topology_models: List[str] = None,
     log_interval: int = LOG_INTERVAL,
     wandb_project: str = "",
     wandb_run_name: str = "",
     entropy_coeff: float = PPO_ENTROPY_COEFF,
     clip_eps: float = PPO_CLIP_EPS,
+    batch_size: int = PPO_BATCH_SIZE,
     best_model_path: str = "",
     final_model_path: str = "",
     resume_path: str = "",
+    eval_interval: int = 0,
 ) -> nn.Module:
     """Train the PPO agent. Pass --variable-networks or --all-networks; saves best checkpoint."""
     set_seed(seed)
@@ -202,38 +205,62 @@ def train(
         from profiling import generate_profiles_from_disnet_graph
         from generate_variable_networks import get_variable_network_paths
 
-        train_paths = get_variable_network_paths(
-            directory=VARIABLE_NETWORKS_DIR,
-            sizes=VARIABLE_TRAIN_SIZES,
-            split="train",
-            tag="",        # exclude test-tagged files (varnet_Xnodes_test_N.txt)
-        )
-        if not train_paths:
-            raise RuntimeError(
-                f"No variable training networks found in {VARIABLE_NETWORKS_DIR}. "
-                "Run generate_variable_networks.py first."
+        _active_topos = topology_models if topology_models else ["ba"]
+        # Map each topology model to its network directory
+        _topo_dir_map = {"ba": VARIABLE_NETWORKS_DIR}
+        for _tm in _active_topos:
+            if _tm != "ba":
+                _topo_dir_map[_tm] = VARIABLE_NETWORKS_DIR.parent / f"variable_networks_{_tm}"
+
+        # Load training paths per topology.
+        # BA training files are untagged: varnet_10nodes_0.txt  → tag=""
+        # Non-BA files carry the model name as tag: varnet_10nodes_ws_0.txt → tag="ws"
+        _paths_by_topo: Dict[str, list] = {}
+        for _tm in _active_topos:
+            _tdir = _topo_dir_map[_tm]
+            _train_tag = "" if _tm == "ba" else _tm
+            _paths = get_variable_network_paths(
+                directory=_tdir,
+                sizes=VARIABLE_TRAIN_SIZES,
+                split="train",
+                tag=_train_tag,
             )
+            if not _paths:
+                raise RuntimeError(
+                    f"No training networks found in {_tdir} for topology '{_tm}'. "
+                    "Run generate_variable_networks.py first."
+                )
+            _paths_by_topo[_tm] = _paths
+            logger.info("Topology '%s': %d training networks in %s", _tm, len(_paths), _tdir)
+
         envs = []
-        for net_idx, net_path in enumerate(train_paths):
-            node_profiles, link_profiles = generate_profiles_from_disnet_graph(
-                str(net_path),
-                max_bandwidth_cap=DISNET_BW_CAP,
-            )
-            num_nodes = len(node_profiles)
-            env = SplitEnv(
-                num_nodes=num_nodes,
-                max_chunks=num_nodes,
-                use_offline_profiles=use_offline_profiles,
-                seed=seed,
-                inject_node_profiles=node_profiles,
-                inject_link_profiles=link_profiles,
-                network_id=net_idx,     # unique ID for each variable network
-            )
-            envs.append(env)
+        # Track index ranges per topology for balanced sampling
+        _topo_env_ranges: Dict[str, tuple] = {}
+        global_idx = 0
+        for _tm in _active_topos:
+            _start = len(envs)
+            for net_path in _paths_by_topo[_tm]:
+                node_profiles, link_profiles = generate_profiles_from_disnet_graph(
+                    str(net_path),
+                    max_bandwidth_cap=DISNET_BW_CAP,
+                )
+                num_nodes = len(node_profiles)
+                env = SplitEnv(
+                    num_nodes=num_nodes,
+                    max_chunks=num_nodes,
+                    use_offline_profiles=use_offline_profiles,
+                    seed=seed,
+                    inject_node_profiles=node_profiles,
+                    inject_link_profiles=link_profiles,
+                    network_id=global_idx,
+                )
+                envs.append(env)
+                global_idx += 1
+            _topo_env_ranges[_tm] = (_start, len(envs))
         assert len(envs) > 0
         logger.info(
-            "Variable-topology training: %d networks  sizes=%s",
-            len(envs), VARIABLE_TRAIN_SIZES,
+            "Mixed-topology training: %d networks across %d topology families %s",
+            len(envs), len(_active_topos), _active_topos,
         )
 
         ref_env = envs[0]
@@ -283,6 +310,55 @@ def train(
         final_path = CHECKPOINT_DIR / final_model_path
         final_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # ── Periodic seen-performance evaluation setup ──
+    # Every _eval_interval steps we run deterministic rollouts on a FIXED
+    # validation set drawn once from the training envs.  Using a fixed set
+    # eliminates sampling noise so the learning curve only reflects genuine
+    # policy improvement (no spike artefacts from different random draws).
+    # eval_interval=0 → auto (every ~500k steps, at least every 10 rollouts).
+    if eval_interval > 0:
+        _eval_interval = eval_interval
+    else:
+        _eval_interval = max(rollout_steps * 100, 500_000)
+    _eval_episodes  = 5   # deterministic rollouts per fixed env; more reps → stable mean
+    _eval_fixed_seed = 2025  # seed for fixed src/dst during eval resets
+
+    # Build fixed validation set: up to 15 envs per node-size per topology,
+    # using a seeded RNG so the same envs are chosen on every run/resume.
+    _eval_rng = np.random.default_rng(seed=42)
+    _eval_fixed_by_topo: Dict[str, list] = {}
+    _EVAL_PER_SIZE = 15  # envs per node-size bucket per topology family (was 5)
+
+    _eval_ranges = (
+        _topo_env_ranges.items()
+        if variable_networks and topology_models
+        else [("ba", (0, len(envs)))]
+    )
+    for _tm, (_s, _e) in _eval_ranges:
+        # Group env indices by num_nodes for size-stratified sampling
+        _size_buckets: Dict[int, list] = {}
+        for _i in range(_s, _e):
+            _nn = getattr(envs[_i], "num_nodes", 0)
+            _size_buckets.setdefault(_nn, []).append(_i)
+        _fixed_idxs = []
+        for _nn in sorted(_size_buckets):
+            _bucket = _size_buckets[_nn]
+            _pick = _eval_rng.choice(
+                _bucket,
+                size=min(_EVAL_PER_SIZE, len(_bucket)),
+                replace=False,
+            )
+            _fixed_idxs.extend(_pick.tolist())
+        _eval_fixed_by_topo[_tm] = [envs[_i] for _i in _fixed_idxs]
+        logger.info(
+            "Fixed eval set '%s': %d envs across %d node-sizes",
+            _tm, len(_eval_fixed_by_topo[_tm]), len(_size_buckets),
+        )
+
+    _curve_csv_path      = best_path.parent / "learning_curve.csv"
+    _curve_header_written = _curve_csv_path.exists()
+    _next_eval_step      = _eval_interval
+
     # ── Model ──
     obs_d = ref_env.observation_space.shape[0]
     ac = build_model(obs_d, ref_env.spec_action).to(device)
@@ -315,19 +391,33 @@ def train(
     rollout_eps: list = []
     n_envs = len(envs)
 
-    # ── Weighted topology sampling: 2× weight for large graphs (7-10 nodes) ──
-    # Uniform sampling underserves larger topologies (harder, equal exposure to
-    # easy 3-6 node graphs). Doubling the weight for n≥7 roughly halves the
-    # performance gap on 7-10 node test graphs.
-    _env_weights = np.array(
-        [2.0 if getattr(e, "num_nodes", 0) >= 7 else 1.0 for e in envs],
-        dtype=np.float64,
-    )
-    _env_weights /= _env_weights.sum()
+    # ── Env-index → topology family lookup ──
+    # Built from _topo_env_ranges when doing mixed training; falls back to "ba".
+    _env_topo: List[str] = ["ba"] * n_envs
+    if variable_networks and topology_models:
+        for _tm, (_s, _e) in _topo_env_ranges.items():
+            for _i in range(_s, _e):
+                _env_topo[_i] = _tm
+
+    # ── Topology-balanced + size-weighted sampling ──
+    # When training on multiple topology families, assign equal total weight to
+    # each family (balanced), then within each family give large graphs (n≥7) 2×
+    # the weight of small graphs (size-weighted).
+    # With a single topology family this reduces to the original size weighting.
+    _env_weights = np.zeros(len(envs), dtype=np.float64)
+    _n_topos = len(_topo_env_ranges) if variable_networks and topology_models else 1
+    for _tm, (_s, _e) in (_topo_env_ranges.items() if variable_networks and topology_models
+                          else [("ba", (0, len(envs)))]):
+        _slice_weights = np.array(
+            [2.0 if getattr(envs[i], "num_nodes", 0) >= 7 else 1.0 for i in range(_s, _e)],
+            dtype=np.float64,
+        )
+        # Normalise within topology so each family contributes 1/_n_topos of total weight
+        _slice_weights /= _slice_weights.sum() * _n_topos
+        _env_weights[_s:_e] = _slice_weights
     logger.info(
-        "Env sampling weights: %d envs with n<7 (w=1), %d envs with n≥7 (w=2)",
-        int((_env_weights < _env_weights.max()).sum()),
-        int((_env_weights >= _env_weights.max()).sum()),
+        "Env sampling: %d topologies × %d envs each (approx); n<7 w=1, n≥7 w=2 within family",
+        _n_topos, len(envs) // max(_n_topos, 1),
     )
 
     logger.info("Starting PPO training  |  timesteps=%d  rollout=%d  lr=%.1e  envs=%d",
@@ -384,6 +474,7 @@ def train(
         for _ in range(rollout_steps):
             env_idx = np.random.choice(n_envs, p=_env_weights)
             env = envs[env_idx]
+            _topo_name = _env_topo[env_idx]
             obs, _ = env.reset()
             obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
             action, log_prob, value = ac.act(obs_t)
@@ -421,6 +512,7 @@ def train(
                 "reward":  reward,
                 "n_total": info.get("num_nodes", "?"),
                 "net_id":  info.get("network_id", "?"),
+                "topo":    _topo_name,
                 "g_sizes": _g_sizes,
                 "chunks":  info.get("chunks", []),
                 "assign":  info.get("assignment", []),
@@ -449,6 +541,7 @@ def train(
             ret_b,
             clip_eps=clip_eps,
             entropy_coeff=entropy_coeff,
+            batch_size=batch_size,
         )
 
         rollout_count += 1
@@ -499,8 +592,8 @@ def train(
             sample = rollout_eps[-10:]
             if sample:
                 logger.info(
-                    "  %4s %2s %4s  G  %7s  %6s  %4s %4s %5s │ split-plan",
-                    "net", "N", "hub", "lat(ms)", "rew", "nb", "vb", "mp",
+                    "  %4s %2s %4s  G  %7s  %6s  %4s %4s %5s %4s │ split-plan",
+                    "net", "N", "hub", "lat(ms)", "rew", "nb", "vb", "mp", "topo",
                 )
                 for ep in sample:
                     hub_s = ep["hub"]
@@ -528,11 +621,12 @@ def train(
                         plan = " | ".join(parts)
                     conn_flag = " ✗conn" if ep.get("conn_p", 0) > 0 else ""
                     logger.info(
-                        "  %4s %2s %3s%s  %d  %7.1f  %+6.2f  %4.2f %4.2f %5.2f │ %s%s",
+                        "  %4s %2s %3s%s  %d  %7.1f  %+6.2f  %4.2f %4.2f %5.2f %4s │ %s%s",
                         ep["net_id"], ep["n_total"],
                         hub_s, hub_flag,
                         ep["groups"], ep["lat_ms"], ep["reward"],
                         ep["nb"], ep["vb"], ep.get("mp", 0.0),
+                        ep.get("topo", "ba"),
                         plan, conn_flag,
                     )
                     # ── Path and hub-candidate annotation ──
@@ -547,6 +641,51 @@ def train(
                         "    src->dst=%s->%s  path=[%s]  top-hubs=[%s]",
                         ep.get("src", "?"), ep.get("dst", "?"), path_str, top_hubs,
                     )
+
+        # ── Periodic seen-performance evaluation ──
+        if global_step >= _next_eval_step:
+            _next_eval_step += _eval_interval
+            ac.eval()
+            _row: Dict[str, float] = {"step": global_step}
+
+            for _tm, _fixed_envs in _eval_fixed_by_topo.items():
+                _lats = []
+                for _ep_idx, _env in enumerate(_fixed_envs):
+                    for _rep in range(_eval_episodes):
+                        # Fixed seed per (env, episode) → identical src/dst every eval
+                        _obs, _ = _env.reset(seed=_eval_fixed_seed + _ep_idx * _eval_episodes + _rep)
+                        _obs_t = torch.as_tensor(_obs, dtype=torch.float32, device=device)
+                        _act, _, _ = ac.act(_obs_t, deterministic=True)
+                        _, _, _, _, _info = _env.step(_act.cpu().numpy())
+                        _lats.append(_info["latency_ms"])
+                _row[f"seen_lat_ms_{_tm}"] = float(np.mean(_lats))
+            _row["seen_lat_ms_all"] = float(np.mean([
+                v for k, v in _row.items()
+                if k.startswith("seen_lat_ms_") and k != "seen_lat_ms_all"
+            ]))
+
+            ac.train()
+
+            # Write to CSV
+            import csv as _csv
+            with open(_curve_csv_path, "a", newline="") as _cf:
+                _writer = _csv.DictWriter(_cf, fieldnames=sorted(_row.keys()))
+                if not _curve_header_written:
+                    _writer.writeheader()
+                    _curve_header_written = True
+                _writer.writerow(_row)
+
+            # Log to W&B
+            if _use_wandb:
+                _wandb.log({f"eval/{k}": v for k, v in _row.items() if k != "step"},
+                           step=global_step)
+
+            logger.info(
+                "  [eval] step=%d  seen_lat=%.1f ms %s",
+                global_step, _row["seen_lat_ms_all"],
+                "  ".join(f"{k.replace('seen_lat_ms_','')[:3]}={v:.0f}" for k, v in _row.items()
+                           if k.startswith("seen_lat_ms_") and k != "seen_lat_ms_all"),
+            )
 
         # ── Checkpoint ──
         if mean_rew > best_reward:
@@ -593,12 +732,19 @@ def parse_args():
     parser.add_argument("--variable-networks", action="store_true",
                         help="Train on variable-topology networks (3/5/7/10 nodes); "
                              "checkpoint saved to checkpoints/variable_networks/")
+    parser.add_argument("--topology-models", nargs="+", default=None,
+                        choices=["ba", "ws", "rgg", "er"],
+                        help="Topology families to train on (default: ba only). "
+                             "Use 'ba ws rgg er' for fully mixed training. "
+                             "Training files must exist in variable_networks_{model}/ dirs.")
     parser.add_argument("--log-interval", type=int, default=LOG_INTERVAL,
                         help="Log every N rollouts (default: %(default)d). Use 1 for max detail.")
     parser.add_argument("--wandb-project", type=str, default="",
                         help="W&B project name. Leave empty to disable W&B logging.")
     parser.add_argument("--wandb-run-name", type=str, default="",
                         help="W&B run display name (optional).")
+    parser.add_argument("--batch-size", type=int, default=PPO_BATCH_SIZE,
+                        help="PPO mini-batch size (default: %(default)s).")
     parser.add_argument("--entropy-coeff", type=float, default=PPO_ENTROPY_COEFF,
                         help="PPO entropy coefficient override (default: config value).")
     parser.add_argument("--clip-eps", type=float, default=PPO_CLIP_EPS,
@@ -609,6 +755,9 @@ def parse_args():
                         help="Final model path relative to checkpoints/ (optional override).")
     parser.add_argument("--resume", type=str, default="",
                         help="Path to a ppo_latest.pt checkpoint to resume training from.")
+    parser.add_argument("--eval-interval", type=int, default=0,
+                        help="Steps between seen-performance evaluations (0 = auto ~500k). "
+                             "Set to e.g. 10000 for smoke tests.")
     return parser.parse_args()
 
 
@@ -623,12 +772,15 @@ if __name__ == "__main__":
         use_offline_profiles=args.offline,
         all_networks=args.all_networks,
         variable_networks=args.variable_networks,
+        topology_models=args.topology_models,
         log_interval=args.log_interval,
         wandb_project=args.wandb_project,
         wandb_run_name=args.wandb_run_name,
         entropy_coeff=args.entropy_coeff,
         clip_eps=args.clip_eps,
+        batch_size=args.batch_size,
         best_model_path=args.best_model_path,
         final_model_path=args.final_model_path,
         resume_path=args.resume,
+        eval_interval=args.eval_interval,
     )

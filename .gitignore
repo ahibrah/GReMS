@@ -17,3 +17,9 @@ logs/
 
 # Experiment tracking
 wandb/
+
+# Checkpoint model weights — large binaries, not version-controlled
+RL_SL/checkpoints/**/*.pt
+
+# Keep learning curve CSVs inside checkpoint dirs
+!RL_SL/checkpoints/**/learning_curve.csv

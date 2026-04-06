@@ -1,4 +1,31 @@
-"""generate_variable_networks.py – Create random connected graphs for RL training/evaluation."""
+# -*- coding: utf-8 -*-
+"""generate_variable_networks.py - Create random connected graphs for RL training/evaluation.
+
+Supported topology models
+-------------------------
+ba  – Barabási-Albert (default).  Scale-free, hub-like degree distribution.
+       Approximates IoT deployments with a central gateway node.
+ws  – Watts-Strogatz small-world.  High clustering + short path lengths.
+       Models sensor mesh networks where devices are geographically clustered.
+rgg – Random Geometric Graph.  Nodes placed uniformly in [0,1]², edges added
+       when Euclidean distance < radius.  Models proximity-based IoT deployment.
+er  – Erdős-Rényi random graph.  Uniform random connectivity, Poisson degree
+       distribution.  Used as a null-model / baseline for topology comparisons.
+
+Usage examples
+--------------
+    # Default BA training set (backward-compatible):
+    python generate_variable_networks.py
+
+    # Watts-Strogatz test set:
+    python generate_variable_networks.py --topology-model ws --sizes 3 4 5 6 7 8 9 10 20
+
+    # RGG test set:
+    python generate_variable_networks.py --topology-model rgg --sizes 3 4 5 6 7 8 9 10 20
+
+    # ER test set:
+    python generate_variable_networks.py --topology-model er --sizes 3 4 5 6 7 8 9 10 20
+"""
 
 import argparse
 import math
@@ -22,8 +49,6 @@ NETWORKS_DIR.mkdir(parents=True, exist_ok=True)
 #   5–15 Mbit/s  : congested WiFi / poor signal (IoT-realistic low end)
 #  15–50 Mbit/s  : typical indoor IoT WiFi (DiSNet paper uses 15 Mbit/s)
 #  50–200 Mbit/s : good WiFi / near-LAN conditions (Jetson Nano 802.11ac)
-# Uniform sampling over (10, 200) put 15 Mbit/s in the bottom 3% of
-# training samples; log-uniform puts it near the 20th percentile.
 BW_RANGE = (5, 200)
 
 # Node computational capacity (comp_rate = node weight in DiSNet).
@@ -33,22 +58,151 @@ COMP_RANGE = (1, 10)
 HUB_COMP_RANGE    = (5, 10)  # gateway / edge-server: higher compute capacity
 WORKER_COMP_RANGE = (1, 6)   # IoT worker nodes: resource-constrained
 
-# Default topology sizes and how many of each to generate
+# Topology sizes: train on 3–10 nodes, held-out test on 20 nodes.
 DEFAULT_SIZES = [3, 4, 5, 6, 7, 8, 9, 10, 20]
 DEFAULT_PER_SIZE = 50         # 50 distinct random topologies per size
 
-# Barabási-Albert attachment parameter m: each new node attaches to m
-# existing nodes (chosen proportionally to degree).  m=2 produces
-# hub-and-spoke-like scale-free graphs that resemble real IoT WiFi
-# topologies where a few gateway nodes are highly connected.
-# EDGE_DENSITY is kept for API compatibility but is no longer used;
-# BA with m=2 yields ~3–3.5 average degree for n≥6 (realistic sparsity).
+# ── Barabási-Albert parameters ──
+# m=2: each new node attaches to 2 existing nodes (preferential attachment).
+# Produces scale-free graphs with hub-like degree distribution.
+# EDGE_DENSITY is kept for API compatibility but is no longer used.
 BA_M = 2
 EDGE_DENSITY = 0.35  # superseded by BA_M; kept for backward compatibility
 
+# ── Watts-Strogatz parameters ──
+# k nearest neighbours in the ring lattice before rewiring.
+# p rewiring probability: 0→regular lattice, 1→random graph.
+# p=0.3 is the canonical small-world regime (Watts & Strogatz 1998).
+WS_K_MAX = 4       # capped at min(WS_K_MAX, n-1); forced even for ring symmetry
+WS_P     = 0.3
+
+# ── Random Geometric Graph parameters ──
+# radius_factor: multiply the theoretical connectivity threshold by this factor.
+# Threshold ≈ sqrt(log(n)/(π·n)); factor>1 ensures connectivity with high prob.
+RGG_RADIUS_FACTOR = 1.6
+RGG_MAX_RETRIES   = 30   # max attempts before bridging disconnected components
+
+# ── Erdős-Rényi parameters ──
+# p_factor: edge probability = p_factor * log(n) / n.
+# p_factor≥2 gives connectivity with high probability (Erdős-Rényi threshold).
+ER_P_FACTOR    = 2.5
+ER_P_MIN       = 0.35     # floor for small n where log(n)/n is too small
+ER_MAX_RETRIES = 30
+
+# All supported topology models
+SUPPORTED_TOPOLOGY_MODELS = ("ba", "ws", "rgg", "er")
+
 
 # ──────────────────────────────────────────────────────────────────
-# Core graph generator  (mirrors network.py generate_random_graph)
+# Per-model graph constructors  (topology only, no node/edge features)
+# ──────────────────────────────────────────────────────────────────
+
+def _make_ba_graph(n, rng, ba_m=None):
+    """Barabási-Albert scale-free graph, m=min(ba_m, n-1)."""
+    m = min(ba_m if ba_m is not None else BA_M, n - 1)
+    seed = rng.randint(0, 2**31)
+    G_ba = nx.barabasi_albert_graph(n, m, seed=seed)
+    G = nx.Graph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(G_ba.edges())
+    assert nx.is_connected(G), "BA graph unexpectedly disconnected"
+    return G
+
+
+def _make_ws_graph(n, rng):
+    """Watts-Strogatz small-world graph.
+
+    k is capped at min(WS_K_MAX, n-1) and rounded down to the nearest even
+    number (≥2) so the ring lattice is symmetric.  For n≤3 this degenerates
+    to a complete graph, which is acceptable.
+    """
+    k_raw = min(WS_K_MAX, n - 1)
+    # Round down to even, keep at least 2
+    k = max(2, k_raw - (k_raw % 2))
+    # Clamp in case rounding pushed k above n-1
+    k = min(k, n - 1)
+    seed = rng.randint(0, 2**31)
+    G_ws = nx.watts_strogatz_graph(n, k, WS_P, seed=seed)
+    # WS with k≥2 is always connected (ring lattice base is connected)
+    G = nx.Graph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(G_ws.edges())
+    return G
+
+
+def _make_rgg_graph(n, rng):
+    """Random Geometric Graph: nodes in [0,1]², edge iff distance < radius.
+
+    Radius is set above the theoretical connectivity threshold.  If the graph
+    is still disconnected (possible at small n), the radius is increased on
+    each retry.  After RGG_MAX_RETRIES, remaining disconnected components are
+    bridged by adding the shortest cross-component edge.
+    """
+    # Theoretical connectivity threshold: sqrt(log(n) / (pi * n))
+    base_radius = math.sqrt(math.log(max(n, 2)) / (math.pi * max(n, 2)))
+    radius = RGG_RADIUS_FACTOR * base_radius
+
+    seed = rng.randint(0, 2**31)
+    G_raw = None
+    for _ in range(RGG_MAX_RETRIES):
+        G_raw = nx.random_geometric_graph(n, radius, seed=seed)
+        G = nx.Graph()
+        G.add_nodes_from(range(n))
+        G.add_edges_from(G_raw.edges())
+        if nx.is_connected(G):
+            return G
+        radius *= 1.1
+        seed = rng.randint(0, 2**31)
+
+    # Fallback: bridge disconnected components using stored node positions.
+    pos = nx.get_node_attributes(G_raw, "pos")
+    components = list(nx.connected_components(G))
+    while len(components) > 1:
+        best_dist, best_u, best_v = float("inf"), None, None
+        for i in range(len(components)):
+            for j in range(i + 1, len(components)):
+                for u in components[i]:
+                    for v in components[j]:
+                        d = math.dist(pos[u], pos[v]) if pos else 1.0
+                        if d < best_dist:
+                            best_dist, best_u, best_v = d, u, v
+        G.add_edge(best_u, best_v)
+        components = list(nx.connected_components(G))
+    return G
+
+
+def _make_er_graph(n, rng):
+    """Erdős-Rényi random graph, guaranteed connected.
+
+    Edge probability p = max(ER_P_MIN, ER_P_FACTOR * log(n) / n).
+    Retries up to ER_MAX_RETRIES with fresh seeds; if still disconnected,
+    bridges remaining components.
+    """
+    p = max(ER_P_MIN, ER_P_FACTOR * math.log(max(n, 2)) / max(n, 2))
+    p = min(p, 1.0)
+
+    seed = rng.randint(0, 2**31)
+    G = None
+    for _ in range(ER_MAX_RETRIES):
+        G_raw = nx.erdos_renyi_graph(n, p, seed=seed)
+        G = nx.Graph()
+        G.add_nodes_from(range(n))
+        G.add_edges_from(G_raw.edges())
+        if nx.is_connected(G):
+            return G
+        seed = rng.randint(0, 2**31)
+
+    # Fallback: bridge components
+    components = list(nx.connected_components(G))
+    for i in range(1, len(components)):
+        u = next(iter(components[i - 1]))
+        v = next(iter(components[i]))
+        G.add_edge(u, v)
+    return G
+
+
+# ──────────────────────────────────────────────────────────────────
+# Core graph generator  (topology + IoT node/edge features)
 # ──────────────────────────────────────────────────────────────────
 
 def generate_random_connected_graph(
@@ -57,50 +211,66 @@ def generate_random_connected_graph(
     comp_range: tuple = COMP_RANGE,
     edge_density: float = EDGE_DENSITY,  # unused; kept for API compatibility
     rng: random.Random = None,
+    topology_model: str = "ba",
+    ba_m: int = None,
 ) -> nx.Graph:
-    """Barabási-Albert IoT graph with n nodes.
+    """Generate a random IoT graph with n nodes using the specified topology model.
 
-    Topology
-    --------
-    Uses preferential attachment (BA model, m=min(2, n-1)) so that one or
-    two nodes naturally accumulate high degree — mirroring a real IoT
-    deployment where a gateway / edge server is the connectivity hub.
+    Topology models
+    ---------------
+    "ba"  – Barabási-Albert (default, scale-free, hub-like)
+    "ws"  – Watts-Strogatz (small-world, high clustering)
+    "rgg" – Random Geometric Graph (proximity-based)
+    "er"  – Erdős-Rényi (random, null model)
 
     Node compute
     ------------
-    The highest-degree node (hub candidate) is assigned compute from
-    HUB_COMP_RANGE (5–10); all other nodes from WORKER_COMP_RANGE (1–6).
-    Ties in degree are broken by node index.
+    The highest-degree node (hub candidate) gets compute from HUB_COMP_RANGE
+    (5–10); all others from WORKER_COMP_RANGE (1–6).  Ties broken by index.
 
     Link bandwidth
     --------------
-    Log-uniform sampling over bw_range so that low-BW conditions (5–15
-    Mbit/s, typical congested IoT WiFi) receive proportional training
-    coverage alongside good-WiFi / near-LAN conditions (50–200 Mbit/s).
+    Log-uniform sampling over bw_range so low-BW IoT conditions receive
+    proportional training coverage alongside good-WiFi conditions.
     """
     if rng is None:
         rng = random
 
-    # ── BA topology (connectivity guaranteed by construction) ──
-    m = min(BA_M, n - 1)
-    ba_seed = rng.randint(0, 2**31)
-    G_ba = nx.barabasi_albert_graph(n, m, seed=ba_seed)
+    if topology_model not in SUPPORTED_TOPOLOGY_MODELS:
+        raise ValueError(
+            f"Unknown topology_model '{topology_model}'. "
+            f"Choose from {SUPPORTED_TOPOLOGY_MODELS}."
+        )
 
-    G = nx.Graph()
-    G.add_nodes_from(range(n))
-    G.add_edges_from(G_ba.edges())
+    # ── Build topology ──
+    if topology_model == "ba":
+        G = _make_ba_graph(n, rng, ba_m=ba_m)
+    elif topology_model == "ws":
+        G = _make_ws_graph(n, rng)
+    elif topology_model == "rgg":
+        G = _make_rgg_graph(n, rng)
+    else:  # "er"
+        G = _make_er_graph(n, rng)
 
-    # ── Hub node: highest degree → high compute (gateway role) ──
-    degrees = dict(G.degree())
-    hub_node = max(range(n), key=lambda i: (degrees[i], i))
-
-    hub_lo,  hub_hi  = HUB_COMP_RANGE
-    wkr_lo,  wkr_hi  = WORKER_COMP_RANGE
-    for i in range(n):
-        if i == hub_node:
-            G.nodes[i]["weight"] = rng.randint(hub_lo, hub_hi)
-        else:
-            G.nodes[i]["weight"] = rng.randint(wkr_lo, wkr_hi)
+    # ── Node compute assignment ──
+    # BA: one hub node (highest degree) gets HUB_COMP_RANGE, others WORKER_COMP_RANGE.
+    #     This reflects a real gateway/edge-server in a hub-spoke IoT deployment.
+    # WS/RGG/ER: no natural hub — all nodes drawn uniformly from COMP_RANGE so the
+    #     compute heterogeneity matches the flat degree distribution of these models.
+    comp_lo, comp_hi = COMP_RANGE
+    if topology_model == "ba":
+        degrees = dict(G.degree())
+        hub_node = max(range(n), key=lambda i: (degrees[i], i))
+        hub_lo, hub_hi = HUB_COMP_RANGE
+        wkr_lo, wkr_hi = WORKER_COMP_RANGE
+        for i in range(n):
+            if i == hub_node:
+                G.nodes[i]["weight"] = rng.randint(hub_lo, hub_hi)
+            else:
+                G.nodes[i]["weight"] = rng.randint(wkr_lo, wkr_hi)
+    else:
+        for i in range(n):
+            G.nodes[i]["weight"] = rng.randint(comp_lo, comp_hi)
 
     # ── Log-uniform BW: equal probability mass per decade ──
     log_lo = math.log(bw_range[0])
@@ -109,7 +279,7 @@ def generate_random_connected_graph(
         bw = int(math.exp(rng.uniform(log_lo, log_hi)))
         G[u][v]["weight"] = bw
 
-    assert nx.is_connected(G), "BA graph unexpectedly disconnected!"
+    assert nx.is_connected(G), f"{topology_model} graph is disconnected after feature assignment"
     return G
 
 
@@ -179,8 +349,10 @@ def get_variable_network_paths(
 def describe_network(G: nx.Graph, name: str = "") -> str:
     bws = [d["weight"] for _, _, d in G.edges(data=True)]
     comps = [G.nodes[i]["weight"] for i in G.nodes()]
+    avg_deg = sum(dict(G.degree()).values()) / G.number_of_nodes()
     return (
         f"{name}  nodes={G.number_of_nodes()}  edges={G.number_of_edges()}  "
+        f"avg_deg={avg_deg:.2f}  "
         f"bw=[{min(bws)},{max(bws)}] Mbit/s  "
         f"comp=[{min(comps)},{max(comps)}]"
     )
@@ -193,13 +365,19 @@ def describe_network(G: nx.Graph, name: str = "") -> str:
 def plot_variable_networks(
     directory: Path = NETWORKS_DIR,
     out_dir: Path = None,
+    tag: str = None,
 ) -> None:
-    """Draw every network as a graph (one PNG per node count) into out_dir."""
+    """Draw every network as a graph (one PNG per node count) into out_dir.
+
+    tag filters which files are plotted (same convention as get_variable_network_paths):
+      None  – all files
+      ""    – BA training files only (3rd part is numeric)
+      "ws"  – WS files only, etc.
+    """
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        import matplotlib.cm as cm
         import matplotlib.colors as mcolors
     except ImportError:
         print("matplotlib not available – skipping topology plots.")
@@ -209,14 +387,24 @@ def plot_variable_networks(
         out_dir = directory / "plots"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Group files by node count ──
+    # ── Group files by node count, filtered by tag ──
     all_paths = sorted(directory.glob("*.txt"))
     by_size: dict = {}
     for p in all_paths:
         try:
-            n = int(p.stem.split("_")[1].replace("nodes", ""))
+            parts = p.stem.split("_")
+            n = int(parts[1].replace("nodes", ""))
         except (IndexError, ValueError):
             continue
+        # Tag filter (mirrors get_variable_network_paths logic)
+        if tag is None:
+            pass
+        elif tag == "":
+            if len(parts) < 3 or not parts[2].isdigit():
+                continue
+        else:
+            if len(parts) < 4 or parts[2] != tag:
+                continue
         by_size.setdefault(n, []).append(p)
 
     if not by_size:
@@ -224,12 +412,13 @@ def plot_variable_networks(
         return
 
     norm = mcolors.Normalize(vmin=COMP_RANGE[0], vmax=COMP_RANGE[1])
-    cmap = matplotlib.colormaps["RdYlBu_r"]
+    cmap = __import__("matplotlib").colormaps["RdYlBu_r"]
 
     for node_count, paths in sorted(by_size.items()):
         n_nets = len(paths)
-        fig, axes = plt.subplots(1, n_nets, figsize=(5 * n_nets, 5),
-                                 constrained_layout=True)
+        fig, axes = __import__("matplotlib.pyplot", fromlist=["subplots"]).subplots(
+            1, n_nets, figsize=(5 * n_nets, 5), constrained_layout=True
+        )
         if n_nets == 1:
             axes = [axes]
 
@@ -247,7 +436,6 @@ def plot_variable_networks(
 
             pos = nx.spring_layout(G, seed=42)
 
-            # Node colours by comp-rate
             comp_vals = [G.nodes[i]["weight"] for i in G.nodes()]
             node_colors = [cmap(norm(c)) for c in comp_vals]
 
@@ -255,26 +443,19 @@ def plot_variable_networks(
                                    node_size=600, alpha=0.9)
             nx.draw_networkx_edges(G, pos, ax=ax, edge_color="#555555",
                                    width=1.5, alpha=0.7)
-
-            # Node labels: id + comp-rate
             node_labels = {i: f"{i}\n({G.nodes[i]['weight']})" for i in G.nodes()}
             nx.draw_networkx_labels(G, pos, labels=node_labels, ax=ax,
                                     font_size=8, font_weight="bold")
-
-            # Edge labels: bandwidth
             edge_labels = {(u, v): f"{d['weight']}" for u, v, d in G.edges(data=True)}
             nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, ax=ax,
                                          font_size=7, alpha=0.85)
-
             ax.set_title(path.stem, fontsize=9)
             ax.axis("off")
 
-        # constrained_layout handles spacing automatically
-        for fmt in ("png",):
-            out_path = out_dir / f"topology_{node_count}nodes.{fmt}"
-            fig.savefig(out_path, dpi=180, bbox_inches="tight")
-            print(f"  [plot] saved → {out_path}")
-        plt.close(fig)
+        out_path = out_dir / f"topology_{node_count}nodes.png"
+        fig.savefig(out_path, dpi=180, bbox_inches="tight")
+        print(f"  [plot] saved → {out_path}")
+        __import__("matplotlib.pyplot", fromlist=["close"]).close(fig)
 
     print(f"\nTopology plots saved to {out_dir}/")
 
@@ -291,32 +472,57 @@ def generate_all(
     verbose: bool = True,
     plot: bool = True,
     tag: str = "",
+    topology_model: str = "ba",
+    ba_m: int = None,
 ) -> dict:
-    """Generate per_size random graphs per node count; save as pickles. Returns name→graph dict."""
+    """Generate per_size random graphs per node count; save as pickles.
+
+    Parameters
+    ----------
+    topology_model : str
+        One of "ba", "ws", "rgg", "er".  For non-BA models the model name is
+        automatically used as the filename tag when *tag* is empty, so files
+        are named  varnet_<n>nodes_<model>_<idx>.txt  and are loadable via
+        get_variable_network_paths(tag='ws') etc.
+    tag : str
+        Explicit filename tag.  Overrides the auto-tag derived from
+        topology_model.  Pass tag="" to use auto-tagging.
+    """
     if sizes is None:
         sizes = DEFAULT_SIZES
 
+    if topology_model not in SUPPORTED_TOPOLOGY_MODELS:
+        raise ValueError(
+            f"Unknown topology_model '{topology_model}'. "
+            f"Choose from {SUPPORTED_TOPOLOGY_MODELS}."
+        )
+
+    # Auto-tag: non-BA models get their name as tag so BA files stay
+    # backward-compatible (no tag in filename).
+    effective_tag = tag if tag != "" else (topology_model if topology_model != "ba" else "")
+
     master_rng = random.Random(seed)
     generated = {}
-
-    tag_part = f"_{tag}" if tag else ""
+    tag_part = f"_{effective_tag}" if effective_tag else ""
 
     for n in sizes:
         for idx in range(per_size):
             name = f"varnet_{n}nodes{tag_part}_{idx}"
             child_seed = master_rng.randint(0, 2**31)
             child_rng = random.Random(child_seed)
-            G = generate_random_connected_graph(n, rng=child_rng)
+            G = generate_random_connected_graph(
+                n, rng=child_rng, topology_model=topology_model, ba_m=ba_m
+            )
             path = save_variable_network(G, name, directory)
             generated[name] = G
             if verbose:
                 print(f"  [saved] {describe_network(G, name)} → {path}")
 
-    print(f"\nGenerated {len(generated)} networks in {directory}")
+    print(f"\nGenerated {len(generated)} networks ({topology_model}) in {directory}")
 
-    # Auto-generate topology PDFs/PNGs (can be suppressed via plot=False)
     if plot:
-        plot_variable_networks(directory=directory)
+        plot_out_dir = directory / ("plots" if topology_model == "ba" else "plots_" + topology_model)
+        plot_variable_networks(directory=directory, out_dir=plot_out_dir, tag=effective_tag)
 
     return generated
 
@@ -331,16 +537,39 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--sizes", nargs="+", type=int, default=DEFAULT_SIZES,
-        help="Node counts to generate (default: 3 5 7 10 20)",
+        help="Node counts to generate (default: 3 4 5 6 7 8 9 10 20)",
     )
     parser.add_argument(
         "--per-size", type=int, default=DEFAULT_PER_SIZE,
-        help="Number of distinct random topologies per size (default: 2)",
+        help="Number of distinct random topologies per size (default: 50)",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--topology-model", type=str, default="ba",
+        choices=SUPPORTED_TOPOLOGY_MODELS,
+        help=(
+            "Topology generative model: "
+            "ba=Barabási-Albert (default), "
+            "ws=Watts-Strogatz small-world, "
+            "rgg=Random Geometric Graph, "
+            "er=Erdős-Rényi random"
+        ),
+    )
+    parser.add_argument(
+        "--ba-m", type=int, default=None,
+        help=(
+            "Barabási-Albert attachment count m (BA topology only). "
+            "m=1: sparse/tree-like; m=2: default scale-free; m=3-4: denser. "
+            "Use different values to test connectivity-level generalisation. "
+            "Defaults to the global BA_M constant (currently 2)."
+        ),
+    )
+    parser.add_argument(
         "--tag", type=str, default="",
-        help="Optional tag inserted in filename (e.g. 'test' → varnet_10nodes_test_0)",
+        help=(
+            "Explicit filename tag (e.g. 'test' → varnet_10nodes_test_0). "
+            "Defaults to the topology model name for non-BA models."
+        ),
     )
     parser.add_argument(
         "--out-dir", type=str, default=str(NETWORKS_DIR),
@@ -348,22 +577,27 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--no-plots", action="store_true",
-        help="Skip generating topology PDF/PNG visualisations",
+        help="Skip generating topology PNG visualisations",
     )
     args = parser.parse_args()
 
+    _ba_m_display = args.ba_m if args.ba_m is not None else BA_M
     print(f"Generating variable-topology networks …")
-    print(f"  Sizes       : {args.sizes}")
-    print(f"  Per size    : {args.per_size}")
-    print(f"  Seed        : {args.seed}")
-    print(f"  Output dir  : {args.out_dir}")
-    print(f"  Plots       : {'disabled' if args.no_plots else 'enabled'}\n")
+    print(f"  Topology model : {args.topology_model}"
+          + (f"  (BA_M={_ba_m_display})" if args.topology_model == "ba" else ""))
+    print(f"  Sizes          : {args.sizes}")
+    print(f"  Per size       : {args.per_size}")
+    print(f"  Seed           : {args.seed}")
+    print(f"  Output dir     : {args.out_dir}")
+    print(f"  Plots          : {'disabled' if args.no_plots else 'enabled'}\n")
 
     nets = generate_all(
         sizes=args.sizes,
         per_size=args.per_size,
         seed=args.seed,
         tag=args.tag,
+        topology_model=args.topology_model,
         directory=Path(args.out_dir),
         plot=not args.no_plots,
+        ba_m=args.ba_m,
     )

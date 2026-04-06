@@ -551,12 +551,25 @@ def main_variable_networks(
     verbose: bool = False,
     use_offline: bool = False,
     plot_dir: Optional[Path] = None,
+    networks_dir: Optional[Path] = None,
+    topology_tag: str = "test",
 ):
-    """Phase 1 (3/5/7/10n, tag='test'): RL + DiSNet + MODNN. Phase 2 (20n): RL only (DiSNet/MODNN exponential)."""
+    """Evaluate the variable-topology model on test graphs.
+
+    topology_tag controls which set of network files is loaded:
+      "test"  – default BA test set (tag='test', generated with seed=123)
+      "ws"    – Watts-Strogatz small-world test set
+      "rgg"   – Random Geometric Graph test set
+      "er"    – Erdős-Rényi random graph test set
+
+    Phase 1 (3–10n): RL + DiSNet + MODNN.
+    Phase 2 (20n):   RL only (DiSNet/MODNN path-selection is exponential).
+    """
     import pickle as _pickle
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as _TimeoutError
     from profiling import generate_profiles_from_disnet_graph
     from generate_variable_networks import get_variable_network_paths
+    _nets_dir = networks_dir if networks_dir is not None else VARIABLE_NETWORKS_DIR
     from run_disnet_live import run_disnet_on_graph as _run_disnet_on_graph
     from run_modnn_live import run_modnn_on_graph as _run_modnn_on_graph
 
@@ -577,7 +590,8 @@ def main_variable_networks(
         return {}
 
     if plot_dir is None:
-        plot_dir = PLOT_DIR / "variable_networks"
+        subdir = "variable_networks" if topology_tag == "test" else f"variable_networks_{topology_tag}"
+        plot_dir = PLOT_DIR / subdir
     plot_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Load model (obs dim and action spec are topology-agnostic) ──
@@ -596,11 +610,13 @@ def main_variable_networks(
 
     print("=" * 80)
     print("  RL Agent – Variable-Topology Generalisation Evaluation")
-    print(f"  Checkpoint: {ckpt_path}")
+    print(f"  Checkpoint:    {ckpt_path}")
+    print(f"  Networks dir:  {_nets_dir}")
+    print(f"  Topology tag:  '{topology_tag}'")
     print(f"  Phase 1: RL + DiSNet + MODNN on small TEST graphs  "
-          f"({VARIABLE_TRAIN_SIZES}n, tag='test')")
+          f"({VARIABLE_TRAIN_SIZES}n, tag='{topology_tag}')")
     print(f"  Phase 2: RL only on large TEST graphs  "
-          f"({VARIABLE_TEST_SIZES}n, tag='test')  [DiSNet/MODNN not applicable]")
+          f"({VARIABLE_TEST_SIZES}n, tag='{topology_tag}')  [DiSNet/MODNN not applicable]")
     print("=" * 80)
 
     # ── Shared helper: evaluate one topology ──
@@ -687,14 +703,15 @@ def main_variable_networks(
     # Phase 1 – Small test graphs (3/5/7/10n)  →  RL + DiSNet + MODNN
     # ══════════════════════════════════════════════════════════════════════════
     small_paths = get_variable_network_paths(
-        VARIABLE_NETWORKS_DIR, sizes=VARIABLE_TRAIN_SIZES, split="train", tag="test"
+        _nets_dir, sizes=VARIABLE_TRAIN_SIZES, split="train", tag=topology_tag
     )
     if not small_paths:
         logger.warning(
-            "No small test graphs found in %s (tag='test', sizes=%s). "
-            "Run: python generate_variable_networks.py --tag test "
-            "--sizes 3 4 5 6 7 8 9 10 --per-size 10 --seed 123",
-            VARIABLE_NETWORKS_DIR, VARIABLE_TRAIN_SIZES,
+            "No small test graphs found in %s (tag='%s', sizes=%s). "
+            "Run: python generate_variable_networks.py --topology-model %s "
+            "--sizes 3 4 5 6 7 8 9 10 --per-size 10",
+            VARIABLE_NETWORKS_DIR, topology_tag, VARIABLE_TRAIN_SIZES,
+            "ba --tag test" if topology_tag == "test" else topology_tag,
         )
 
     print(f"\n{'─'*80}")
@@ -743,14 +760,15 @@ def main_variable_networks(
     # Phase 2 – Large test graphs (20n)  →  RL only
     # ══════════════════════════════════════════════════════════════════════════
     large_paths = get_variable_network_paths(
-        VARIABLE_NETWORKS_DIR, sizes=VARIABLE_TEST_SIZES, split="test", tag="test"
+        _nets_dir, sizes=VARIABLE_TEST_SIZES, split="test", tag=topology_tag
     )
     if not large_paths:
         logger.warning(
-            "No large test graphs found in %s (tag='test', sizes=%s). "
-            "Run: python generate_variable_networks.py --tag test "
-            "--sizes 20 --per-size 10 --seed 123",
-            VARIABLE_NETWORKS_DIR, VARIABLE_TEST_SIZES,
+            "No large test graphs found in %s (tag='%s', sizes=%s). "
+            "Run: python generate_variable_networks.py --topology-model %s "
+            "--sizes 20 --per-size 10",
+            VARIABLE_NETWORKS_DIR, topology_tag, VARIABLE_TEST_SIZES,
+            "ba --tag test" if topology_tag == "test" else topology_tag,
         )
 
     print(f"\n{'─'*80}")
@@ -963,12 +981,9 @@ def _plot_large_generalization(labels: list, rl_lats: list, save_dir: Path):
 def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
     """Generate publication-quality comparison figures (PDF + PNG).
 
-    Produces 5 plots:
-      1. latency_vs_nodes_paper  – mean ± std line plot with shaded bands
-      2. latency_cdf             – empirical CDF of inference latency
-      3. win_rate                – per-node-count win rate (% RL beats baseline)
-      4. g_vs_nodes              – mean vertical groups (G) chosen vs topology size
-      5. scatter_rl_vs_baselines – RL vs DiSNet / MODNN scatter per network
+    Produces 2 plots:
+      1. win_rate   – per-node-count win rate (% RL beats baseline)
+      2. g_vs_nodes – mean vertical groups (G) chosen vs topology size
     """
     try:
         import matplotlib
@@ -1012,62 +1027,7 @@ def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
 
     ns = sorted(by_n.keys())
 
-    # ── 1: Latency vs Nodes (mean ± std shaded bands) ──
-    with plt.rc_context(RC):
-        fig, ax = plt.subplots(figsize=(7, 4.5))
-
-        def _band(ax, xs, key, color, label, marker, ls="-"):
-            means = [np.mean(by_n[n][key]) if by_n[n][key] else np.nan for n in xs]
-            stds  = [np.std(by_n[n][key])  if by_n[n][key] else 0.0   for n in xs]
-            means, stds = np.array(means), np.array(stds)
-            ax.errorbar(xs, means, yerr=stds, marker=marker, ms=7, lw=2,
-                        color=color, label=label, linestyle=ls,
-                        capsize=4, capthick=1.5, elinewidth=1.5)
-            ax.fill_between(xs, np.maximum(means - stds, 0), means + stds,
-                            alpha=0.12, color=color)
-
-        _band(ax, ns, "rl",     C_RL,     "RL Agent", "o")
-        _band(ax, ns, "disnet", C_DISNET, "DiSNet",          "s", ls="--")
-        _band(ax, ns, "modnn",  C_MODNN,  "MODNN",           "D", ls="--")
-        ax.set_xlabel("Number of Nodes")
-        ax.set_ylabel("Inference Latency (s)")
-        ax.set_title("Latency vs. Network Size (mean ± std, 10 topologies per size)")
-        ax.set_xticks(ns)
-        ax.legend()
-        ax.grid(alpha=0.3, linestyle="--")
-        ax.set_ylim(bottom=0)
-        fig.tight_layout()
-        _save(fig, "latency_vs_nodes_paper")
-
-    # ── 2: CDF of latency across all test networks ──
-    all_rl     = [v for n in ns for v in by_n[n]["rl_all"]]
-    all_disnet = [v for n in ns for v in by_n[n]["disnet"]]
-    all_modnn  = [v for n in ns for v in by_n[n]["modnn"]]
-
-    with plt.rc_context(RC):
-        fig, ax = plt.subplots(figsize=(6, 4))
-
-        def _cdf(ax, data, color, label, ls="-"):
-            if not data:
-                return
-            xs = np.sort(data)
-            ys = np.arange(1, len(xs) + 1) / len(xs)
-            ax.step(xs, ys, where="post", color=color, lw=2, label=label, linestyle=ls)
-
-        _cdf(ax, all_rl,     C_RL,     "RL Agent")
-        _cdf(ax, all_disnet, C_DISNET, "DiSNet",          ls="--")
-        _cdf(ax, all_modnn,  C_MODNN,  "MODNN",           ls="--")
-        ax.set_xlabel("Inference Latency (s)")
-        ax.set_ylabel("CDF")
-        ax.set_title("Empirical CDF of Inference Latency")
-        ax.legend()
-        ax.grid(alpha=0.3, linestyle="--")
-        ax.set_xlim(left=0)
-        ax.set_ylim(0, 1.05)
-        fig.tight_layout()
-        _save(fig, "latency_cdf")
-
-    # ── 3: Win rate per node count ──
+    # ── 1: Win rate per node count ──
     def _win_rate(n, baseline_key):
         rl_v = by_n[n]["rl"]
         bl_v = by_n[n][baseline_key]
@@ -1097,7 +1057,7 @@ def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
         fig.tight_layout()
         _save(fig, "win_rate")
 
-    # ── 4: Mean G chosen vs node count ──
+    # ── 2: Mean G chosen vs node count ──
     mean_g = [np.nanmean(by_n[n]["g"]) if by_n[n]["g"] else np.nan for n in ns]
     std_g  = [np.nanstd(by_n[n]["g"])  if by_n[n]["g"] else 0.0    for n in ns]
 
@@ -1118,43 +1078,6 @@ def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
         fig.tight_layout()
         _save(fig, "g_vs_nodes")
 
-    # ── 5: Scatter RL vs DiSNet / MODNN per network ──
-    pairs_d = [(rec["rl_lat_s"], rec["disnet_lat_s"], rec["num_nodes"])
-               for rec in small_results.values() if rec["disnet_lat_s"] is not None]
-    pairs_m = [(rec["rl_lat_s"], rec["modnn_lat_s"],  rec["num_nodes"])
-               for rec in small_results.values() if rec["modnn_lat_s"]  is not None]
-
-    if pairs_d or pairs_m:
-        with plt.rc_context(RC):
-            fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
-            for ax_s, pairs, bl_label in [
-                (axes[0], pairs_d, "DiSNet"),
-                (axes[1], pairs_m, "MODNN"),
-            ]:
-                if not pairs:
-                    ax_s.set_visible(False)
-                    continue
-                rl_v, bl_v, nn_v = zip(*pairs)
-                all_v = list(rl_v) + list(bl_v)
-                lo, hi = min(all_v) * 0.9, max(all_v) * 1.1
-                sc = ax_s.scatter(bl_v, rl_v, c=nn_v, cmap="viridis",
-                                  s=60, zorder=3, edgecolors="k", lw=0.5)
-                ax_s.plot([lo, hi], [lo, hi], "k--", lw=1, alpha=0.6, label="Equal latency")
-                ax_s.fill_between([lo, hi], [lo, lo], [hi, hi],
-                                  alpha=0.04, color="green")
-                ax_s.set_xlabel(f"{bl_label} Latency (s)")
-                ax_s.set_ylabel("RL Agent Latency (s)")
-                ax_s.set_title(f"RL vs {bl_label}\n(below diagonal = RL wins)")
-                ax_s.set_xlim(lo, hi)
-                ax_s.set_ylim(lo, hi)
-                ax_s.legend(fontsize=9)
-                ax_s.grid(alpha=0.3, linestyle="--")
-                plt.colorbar(sc, ax=ax_s, label="Num Nodes")
-            fig.suptitle("RL Agent vs. Baselines — Per Test Topology",
-                         fontweight="bold")
-            fig.tight_layout()
-            _save(fig, "scatter_rl_vs_baselines")
-
 
 # ─────────────────────────────────────────────────
 # Main (single-network)
@@ -1172,13 +1095,17 @@ def main(
     live_disnet: bool = True,
     disnet_runs: int = 3,
     plot_dir_str: Optional[str] = None,
+    networks_dir_str: Optional[str] = None,
+    topology_tag: str = "test",
+    save_json: Optional[str] = None,
 ):
     set_seed(seed)
 
     _plot_dir = Path(plot_dir_str) if plot_dir_str else None
+    _nets_dir = Path(networks_dir_str) if networks_dir_str else None
 
     if variable_networks:
-        return main_variable_networks(
+        results = main_variable_networks(
             model_path=model_path if model_path != str(BEST_MODEL_PATH)
                        else str(VARIABLE_NET_BEST_PATH),
             episodes=episodes,
@@ -1187,7 +1114,44 @@ def main(
             verbose=verbose,
             use_offline=use_offline,
             plot_dir=_plot_dir,
+            networks_dir=_nets_dir,
+            topology_tag=topology_tag,
         )
+        if save_json and results:
+            import json
+            _json_path = Path(save_json)
+            _json_path.parent.mkdir(parents=True, exist_ok=True)
+            # Compute summary stats for the JSON
+            _sm = results.get("small", {})
+            _rl_lats = [r["rl_lat_s"] for r in _sm.values()]
+            _d_lats  = [r["disnet_lat_s"] for r in _sm.values() if r.get("disnet_lat_s") is not None]
+            _m_lats  = [r["modnn_lat_s"]  for r in _sm.values() if r.get("modnn_lat_s")  is not None]
+            _impr_d  = [(d - r) / d * 100 for r, d in zip(_rl_lats, _d_lats) if d > 0]
+            _impr_m  = [(m - r) / m * 100 for r, m in zip(_rl_lats, _m_lats) if m > 0]
+            _summary = {
+                "topology_tag": topology_tag,
+                "networks_dir": str(_nets_dir or VARIABLE_NETWORKS_DIR),
+                "model_path": model_path,
+                "n_small_graphs": len(_sm),
+                "mean_rl_lat_s": float(np.mean(_rl_lats)) if _rl_lats else None,
+                "mean_disnet_lat_s": float(np.mean(_d_lats)) if _d_lats else None,
+                "mean_modnn_lat_s": float(np.mean(_m_lats)) if _m_lats else None,
+                "mean_impr_vs_disnet_pct": float(np.mean(_impr_d)) if _impr_d else None,
+                "mean_impr_vs_modnn_pct": float(np.mean(_impr_m)) if _impr_m else None,
+                "per_graph": {
+                    name: {
+                        "rl": r["rl_lat_s"],
+                        "disnet": r.get("disnet_lat_s"),
+                        "modnn": r.get("modnn_lat_s"),
+                        "n_nodes": r.get("num_nodes"),
+                    }
+                    for name, r in _sm.items()
+                },
+            }
+            with open(_json_path, "w") as _f:
+                json.dump(_summary, _f, indent=2)
+            logger.info("Results saved → %s", _json_path)
+        return results
 
     if all_networks:
         return main_all_networks(
@@ -1231,6 +1195,24 @@ def parse_args():
                         help="Number of DiSNet inference runs to average")
     parser.add_argument("--plot-dir", type=str, default=None,
                         help="Directory to save plots (default: plots/ or plots/variable_networks/)")
+    parser.add_argument("--networks-dir", type=str, default=None,
+                        help="Override the network directory for --variable-networks "
+                             "(default: variable_networks/). Use this to point at a custom "
+                             "test set such as variable_networks_lowbw/.")
+    parser.add_argument(
+        "--save-json", type=str, default=None,
+        help="Save evaluation summary to a JSON file (for seen-vs-unseen aggregation).",
+    )
+    parser.add_argument(
+        "--topology-tag", type=str, default="test",
+        help=(
+            "Tag used to select which topology files to evaluate on "
+            "(default: 'test' = BA test set). "
+            "Use 'ws', 'rgg', or 'er' to evaluate on the corresponding "
+            "topology model. Files must first be generated with: "
+            "python generate_variable_networks.py --topology-model <model>"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1248,4 +1230,7 @@ if __name__ == "__main__":
         live_disnet=not args.no_live_disnet,
         disnet_runs=args.disnet_runs,
         plot_dir_str=args.plot_dir,
+        networks_dir_str=args.networks_dir,
+        topology_tag=args.topology_tag,
+        save_json=args.save_json,
     )

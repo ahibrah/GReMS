@@ -5,6 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --partition=disco.med
 #SBATCH --gres=gpu:1
+#SBATCH --constraint="geforce_rtx_3090|titan_rtx|tesla_v100"
 #SBATCH --mem=32G
 #SBATCH --time=47:59:00
 
