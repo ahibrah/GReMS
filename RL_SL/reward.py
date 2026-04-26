@@ -48,5 +48,5 @@ def compute_reward(latency: float, alpha: float = ALPHA) -> float:
     -------
     float – reward value (always ≤ 0; higher = faster).
     """
-    latency = max(latency, 1.0)   # guard against log(0)
+    latency = max(latency, 1.0)   # floor only — no cap; reward_rms handles scale
     return -alpha * np.log(latency)

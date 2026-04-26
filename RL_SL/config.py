@@ -77,33 +77,31 @@ NUM_LAYERS = len(MODEL_CFG)  # 21
 # ──────────────────────────────────────────────
 # Per-layer CPU forward times (ms)
 # ──────────────────────────────────────────────
-# Measured on the server CPU via  python profiling.py --device cpu
-# and stored here so that no separate profiling step is needed before
-# training or evaluation.  These serve as IoT-device compute proxies
-# (CPU is roughly comparable to a Jetson Nano / Raspberry Pi 4 for
-# VGG-16 inference).  Total ≈ 896 ms for a full forward pass.
+# Measured on ETH tik42x (Intel Xeon E5-2690 @ 2.90 GHz, 16 threads)
+# via  python3 profiling.py --device cpu
+# Total ≈ 394.60 ms for a full VGG-16 forward pass.
 LAYER_FWD_MS = [
-    102.388,  #  0  conv1_1
-    193.368,  #  1  conv1_2
-      1.880,  #  2  pool1
-      3.295,  #  3  conv2_1
-     97.095,  #  4  conv2_2
-      0.945,  #  5  pool2
-      3.367,  #  6  conv3_1
-     94.969,  #  7  conv3_2
-     96.094,  #  8  conv3_3
-      0.495,  #  9  pool3
-      2.991,  # 10  conv4_1
-     96.467,  # 11  conv4_2
-     96.289,  # 12  conv4_3
-      0.256,  # 13  pool4
-      1.980,  # 14  conv5_1
-      2.011,  # 15  conv5_2
-      2.110,  # 16  conv5_3
-      0.076,  # 17  pool5
-    100.073,  # 18  fc6
-      0.280,  # 19  fc7
-      0.106,  # 20  fc8
+     14.702,  #  0  conv1_1
+     34.396,  #  1  conv1_2
+      6.294,  #  2  pool1
+     28.855,  #  3  conv2_1
+     33.150,  #  4  conv2_2
+      3.218,  #  5  pool2
+     23.706,  #  6  conv3_1
+     31.697,  #  7  conv3_2
+     32.194,  #  8  conv3_3
+      4.168,  #  9  pool3
+     24.072,  # 10  conv4_1
+     29.671,  # 11  conv4_2
+     31.960,  # 12  conv4_3
+      0.272,  # 13  pool4
+     26.840,  # 14  conv5_1
+     25.004,  # 15  conv5_2
+     19.907,  # 16  conv5_3
+      2.106,  # 17  pool5
+     13.907,  # 18  fc6
+      5.219,  # 19  fc7
+      3.264,  # 20  fc8
 ]
 
 # ──────────────────────────────────────────────
@@ -148,20 +146,25 @@ LAYER_SPATIAL_OUT = [
 # IoT Reference LUT  (Jetson Nano MAXN, calibrated)
 # ──────────────────────────────────────────────
 # DiSNet measured Jetson Nano MAXN (CPU, float32, VGG-16): 7 253.3 ms total.
-# Server CPU total from LAYER_FWD_MS above:                   896.5 ms.
-# Calibration scale: 7253.3 / 896.5 ≈ 8.09×
+# ETH tik42x (Intel Xeon E5-2690) total from LAYER_FWD_MS above:  394.6 ms.
+# Calibration scale: 7253.3 / 394.6 ≈ 18.38×
 #
 # IOT_REF_WEIGHT = 1  ↔  Jetson Nano MAXN speed (slowest reference device).
 # A node of weight W executes layer l in:
 #     LAYER_IOT_FWD_MS[l] * IOT_REF_WEIGHT / W   milliseconds
 # which gives:
 #   weight=1  → Jetson Nano MAXN speed  (~7 250 ms total)
-#   weight=4  → 5W-mode Nano equivalent (~4 200 ms / 8.09 × 4 ≈ 4 × ratio)
-#   weight=10 → fast edge node           (~  725 ms total)
+#   weight=4  → ~1 810 ms total  (~4× faster than Nano)
+#   weight=10 → ~725 ms total    (~10× faster than Nano)
 #
-# This keeps results directly comparable with DiSNet paper measurements
-# while correctly modelling heterogeneous node capacities via node_weight.
-_IOT_CALIBRATION_SCALE = 7253.297 / 896.5   # ≈ 8.09
+# Real-world reference points (VGG-16 CPU inference, measured):
+#   Jetson Nano MAXN       7 253 ms  →  weight ≈ 1.0  (DiSNet paper)
+#   Intel Xeon E5-2697A v4 1 626 ms  →  weight ≈ 4.5  (measured)
+#   Intel Xeon E5-2690      394 ms   →  weight ≈ 18   (this machine)
+#   Apple M1                111 ms   →  weight ≈ 65   (measured)
+#
+# The [1, 10] training range is a conservative subset of the real spread.
+_IOT_CALIBRATION_SCALE = 7253.297 / 394.6   # ≈ 18.38
 IOT_REF_WEIGHT         = 1                   # reference node weight (Jetson Nano MAXN)
 LAYER_IOT_FWD_MS       = [t * _IOT_CALIBRATION_SCALE for t in LAYER_FWD_MS]
 
@@ -231,6 +234,63 @@ DEVICE_PACE_RATE = 1    # Use raw LUT timings for more realistic absolute latenc
 # Ranges: 0.0 (perfect linear scaling) to 1.0 (no speedup from heterogeneity).
 DEVICE_SCALING_DIMINISHING_RETURN = 0.4
 
+# ──────────────────────────────────────────────
+# Background compute load (MMPP)
+# ──────────────────────────────────────────────
+# Each IoT node carries exogenous background compute load modelled as a
+# two-state MMPP (Markov-Modulated Poisson Process).  See dynamic_channel.py.
+#
+# Markov chain transition probabilities (per episode / env reset):
+#   MMPP_TRANS_LH:  P(LOW→HIGH) — occasional load spike
+#   MMPP_TRANS_HL:  P(HIGH→LOW) — recovery back to baseline
+#   Steady-state:   P(HIGH) = TRANS_LH / (TRANS_LH + TRANS_HL) ≈ 0.20
+#
+# Per-state utilization distributions (ρ — M/M/1 server utilization):
+#   LOW  state: ρ ~ U(MMPP_LOAD_LOW_MIN,  MMPP_LOAD_LOW_MAX)   = U(0.10, 0.35)
+#   HIGH state: ρ ~ U(MMPP_LOAD_HIGH_MIN, MMPP_LOAD_HIGH_MAX)  = U(0.55, 0.80)
+#   Expected mean: E[ρ] ≈ 0.80 × 0.225 + 0.20 × 0.675 = 0.315
+#
+# Compute slowdown (M/M/1 queue approximation):
+#   slowdown(ρ) = 1 / (1 − ρ),  capped at COMPUTE_SLOWDOWN_MAX
+#   ρ = 0.10 → ×1.11   ρ = 0.35 → ×1.54
+#   ρ = 0.70 → ×3.33   ρ = 0.80 → ×5.00 → capped at 4.0
+MMPP_TRANS_LH        = 0.05   # P(LOW→HIGH) per episode
+MMPP_TRANS_HL        = 0.20   # P(HIGH→LOW) per episode
+MMPP_LOAD_LOW_MIN    = 0.10   # ρ lower bound in LOW state
+MMPP_LOAD_LOW_MAX    = 0.35   # ρ upper bound in LOW state
+MMPP_LOAD_HIGH_MIN   = 0.55   # ρ lower bound in HIGH state
+MMPP_LOAD_HIGH_MAX   = 0.80   # ρ upper bound in HIGH state
+COMPUTE_SLOWDOWN_MAX = 4.0    # M/M/1 slowdown cap (guards against ρ → 1)
+
+# ──────────────────────────────────────────────
+# Gilbert-Elliott link bandwidth model
+# ──────────────────────────────────────────────
+# Each link has an independent two-state Markov chain (Good/Bad) modelling
+# temporal fading and interference [Gilbert 1960, Elliott 1963].
+# See dynamic_channel.py — LinkBWModel.
+#
+# Transition probabilities (per MDP step):
+#   GE_TRANS_GB: P(Good→Bad) — occasional link degradation
+#   GE_TRANS_BG: P(Bad→Good) — faster recovery
+#   Steady-state: P(Bad) = 0.10/(0.10+0.40) = 0.20
+#   (80% time in Good state — consistent with predominantly good-channel
+#    conditions in IoT mesh deployments [Srinivasan et al. SenSys 2011])
+#
+# Per-state factor applied to base BW B_ij (sampled log-uniformly at reset):
+#   Good: effective_bw = B_ij * U(0.80, 1.00)  — near full capacity
+#   Bad:  effective_bw = B_ij * U(0.10, 0.35)  — fading/interference
+GE_TRANS_GB           = float(os.environ.get("GE_TRANS_GB",           "0.10"))
+GE_TRANS_BG           = float(os.environ.get("GE_TRANS_BG",           "0.40"))
+GE_BW_GOOD_FACTOR_MIN = float(os.environ.get("GE_BW_GOOD_FACTOR_MIN", "0.80"))
+GE_BW_GOOD_FACTOR_MAX = float(os.environ.get("GE_BW_GOOD_FACTOR_MAX", "1.00"))
+GE_BW_BAD_FACTOR_MIN  = float(os.environ.get("GE_BW_BAD_FACTOR_MIN",  "0.30"))
+GE_BW_BAD_FACTOR_MAX  = float(os.environ.get("GE_BW_BAD_FACTOR_MAX",  "0.50"))
+
+# ──────────────────────────────────────────────
+# MDP episode length
+# ──────────────────────────────────────────────
+EPISODE_LENGTH = 10    # steps per episode (MMPP + G-E chains advance once at reset, not per step)
+
 # Fixed overheads (ms) — account for setup, sync, and network stack costs.
 # These are added independently per group/hop and are NOT scaled by device speed.
 OVERHEAD_REMOTE_NODE_SETUP = 5.0   # per remote worker: connection, GPU memory alloc, etc.
@@ -273,6 +333,11 @@ MEMORY_OVERLOAD_PENALTY = 200.0 # strong enough that even 1 overloaded node forc
 # Exploration bonuses
 NODE_UTIL_BONUS  = 25.0  # incentivise horizontal workers — stronger signal for N=7-10
 VSPLIT_BONUS     = 0.0   # not needed — memory penalty drives G≥3
+# Dense routing-quality bonus: reward for routing through GOOD-state G-E links.
+# Low-variance signal (determined by G-E state at step time, not by noisy latency)
+# that breaks the chicken-and-egg between a stuck critic and a random policy.
+# 0.0 when ALL inter-group transitions use BAD links; 5.0 when ALL use GOOD links.
+ROUTING_QUALITY_BONUS = 5.0
 
 # ──────────────────────────────────────────────
 # Discrete action space
@@ -284,12 +349,12 @@ BW_CONNECTED_THRESHOLD = 1.0  # MB/s – above this = connected edge
 # PPO hyper-parameters
 # ──────────────────────────────────────────────
 PPO_LR = 3e-4                   # initial learning rate (annealed linearly to 0)
-PPO_GAMMA = 1.0                 # discount (1.0 for one-step episodes)
-PPO_GAE_LAMBDA = 1.0            # GAE lambda (unused in one-step, kept for generality)
+PPO_GAMMA = 0.99                # discount factor for multi-step MDP
+PPO_GAE_LAMBDA = 0.95           # GAE lambda for advantage estimation
 PPO_CLIP_EPS = 0.2              # clipping epsilon
 PPO_ENTROPY_COEFF = 0.06         # GNN structural features prevent collapse without aggressive entropy;
                                  # 0.12 was MLP-specific fix for G=2 local-optimum
-PPO_VALUE_COEFF = 0.5           # value loss weight
+PPO_VALUE_COEFF = 0.5           # 1.0 caused critic oscillation (v: 3→7→3→7); 0.5 gives steadier convergence
 PPO_MAX_GRAD_NORM = 0.5         # gradient clipping
 PPO_EPOCHS = 4                  # update epochs per rollout
 PPO_BATCH_SIZE = 512            # larger batches → more topology diversity per GNN gradient step

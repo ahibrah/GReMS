@@ -78,6 +78,7 @@ python3 train.py \
     --clip-eps 0.1 \
     --best-model-path "${BEST_REL}" \
     --final-model-path "${FINAL_REL}" \
+    --no-bg-load \
     --wandb-project rl-gnn \
     --wandb-run-name "${RUN_TAG}" \
     ${RESUME_FLAG}
@@ -92,6 +93,7 @@ python3 evaluate.py \
     --episodes 100 \
     --device cuda \
     --offline \
+    --no-bg-load \
     --plot-dir plots/variable_networks_gnn_G2 \
     --save-json results/G2_ba.json
 
@@ -108,6 +110,7 @@ for TOPO in ws rgg er; do
         --episodes 100 \
         --device cuda \
         --offline \
+        --no-bg-load \
         --plot-dir "plots/variable_networks_gnn_G2_${TOPO}" \
         --save-json "results/G2_${TOPO}.json"
 done
@@ -124,6 +127,7 @@ python3 evaluate.py \
     --episodes 100 \
     --device cuda \
     --offline \
+    --no-bg-load \
     --plot-dir "plots/connectivity_gnn_G2_ba_m2" \
     --save-json "results/G2_connectivity_ba_m2.json"
 
@@ -145,6 +149,7 @@ for M in 1 3 4; do
         --episodes 100 \
         --device cuda \
         --offline \
+        --no-bg-load \
         --plot-dir "plots/connectivity_gnn_G2_ba_m${M}" \
         --save-json "results/G2_connectivity_ba_m${M}.json"
 done

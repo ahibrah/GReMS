@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 from config import (
+    COMPUTE_SLOWDOWN_MAX,
     DEVICE_PACE_RATE,
     IOT_REF_WEIGHT,
     LAYER_IOT_FWD_MS,
@@ -81,11 +82,14 @@ def measure_rl_plan_latency_ms(
     bw  = np.array(link_profiles["bandwidth"], dtype=float)  # MB/s
     lat = np.array(link_profiles["latency"],   dtype=float)  # ms
 
-    # Build node-weight lookup: compute_capacity == G.nodes[i]["weight"]
+    # Build node-weight and background-load lookups from node_profiles
     node_weight_map: Dict[int, float] = {}
+    node_load_map:   Dict[int, float] = {}
     if node_profiles:
         for entry in node_profiles:
-            node_weight_map[int(entry["node_id"])] = float(entry["compute_capacity"])
+            nid = int(entry["node_id"])
+            node_weight_map[nid] = float(entry["compute_capacity"])
+            node_load_map[nid]   = float(entry.get("current_load", 0.0))
 
     def _node_weight(nid: int) -> float:
         return max(node_weight_map.get(nid, IOT_REF_WEIGHT), 1e-6)
@@ -93,6 +97,12 @@ def measure_rl_plan_latency_ms(
     def _effective_speedup(node_weight: float) -> float:
         """Sublinear device scaling: diminishing returns from heterogeneity."""
         return 1.0 + DEVICE_SCALING_DIMINISHING_RETURN * max(node_weight - 1.0, 0.0)
+
+    def _bg_slowdown(nid: int) -> float:
+        """M/M/1 compute slowdown from background load: 1/(1-ρ), capped."""
+        rho = node_load_map.get(nid, 0.0)
+        rho = max(0.0, min(rho, 1.0 - 1e-6))  # guard against ρ ≥ 1
+        return min(1.0 / (1.0 - rho), COMPUTE_SLOWDOWN_MAX)
 
     total_ms     = 0.0
     layer_offset = 0
@@ -159,9 +169,10 @@ def measure_rl_plan_latency_ms(
             for nid, frac in node_frac.items():
                 w_j      = _node_weight(nid)
                 speedup  = _effective_speedup(w_j)
+                slowdown = _bg_slowdown(nid)
                 fov_frac = min(frac + 4.0 / H_in, 1.0)  # proportional share + FoV overlap
                 group_ms = sum(
-                    LAYER_IOT_FWD_MS[li] * fov_frac * IOT_REF_WEIGHT / speedup
+                    LAYER_IOT_FWD_MS[li] * fov_frac * IOT_REF_WEIGHT / speedup * slowdown
                     for li in range(layer_offset, g_end)
                 )
                 if group_ms > compute_ms:
@@ -170,9 +181,10 @@ def measure_rl_plan_latency_ms(
             # Single worker (or FC group): use the assigned node's weight.
             nid = active[0] if active else hub
             w_j = _node_weight(nid)
-            speedup = _effective_speedup(w_j)
+            speedup  = _effective_speedup(w_j)
+            slowdown = _bg_slowdown(nid)
             compute_ms = sum(
-                LAYER_IOT_FWD_MS[li] * IOT_REF_WEIGHT / speedup
+                LAYER_IOT_FWD_MS[li] * IOT_REF_WEIGHT / speedup * slowdown
                 for li in range(layer_offset, g_end)
             )
 

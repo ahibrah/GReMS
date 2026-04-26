@@ -116,6 +116,7 @@ def plot_learning_curve(curves: list, labels: list, out_dir: Path,
         steps_m = [s / 1e6 for s in steps]
         if smooth_alpha < 1.0:
             smoothed = ema(lats_s, smooth_alpha)
+            ax.plot(steps_m, lats_s, "-", color=color, lw=1.0, alpha=0.25)
             ax.plot(steps_m, smoothed, "-", color=color, lw=2.2, label=label)
         else:
             ax.plot(steps_m, lats_s, "o-", color=color, lw=2, markersize=5, label=label)
@@ -160,6 +161,7 @@ def plot_per_topology_curves(curve: dict, out_dir: Path, run_name: str = "",
         lats_s = [v / 1000.0 for v in curve[key]]
         color = _COLORS.get(topo, "#555555")
         if smooth_alpha < 1.0:
+            ax.plot(steps_m, lats_s, "-", color=color, lw=1.0, alpha=0.25)
             ax.plot(steps_m, ema(lats_s, smooth_alpha), "-", color=color, lw=2.2,
                     label=f"{topo.upper()}")
         else:
@@ -214,7 +216,7 @@ def plot_seen_vs_unseen_final(records: list, out_dir: Path, run_name: str = ""):
 
     # ── Latency bar chart ──
     fig, ax = plt.subplots(figsize=(max(8, 2.5 * len(labels)), 5))
-    ax.bar(x - w, mean_rl, w, label="RL Agent", color="#2196F3", edgecolor="k", lw=0.7)
+    ax.bar(x - w, mean_rl, w, label="SPARL", color="#2196F3", edgecolor="k", lw=0.7)
     ax.bar(x,     mean_d,  w, label="DiSNet",   color="#4CAF50", edgecolor="k", lw=0.7)
     ax.bar(x + w, mean_m,  w, label="MODNN",    color="#FF9800", edgecolor="k", lw=0.7)
     ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=11)

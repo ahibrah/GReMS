@@ -2,7 +2,7 @@
 
 import argparse
 from collections import deque
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 try:
     import wandb as _wandb
@@ -26,6 +26,8 @@ from config import (
     PPO_CLIP_EPS,
     PPO_ENTROPY_COEFF,
     PPO_EPOCHS,
+    PPO_GAMMA,
+    PPO_GAE_LAMBDA,
     PPO_LR,
     PPO_MAX_GRAD_NORM,
     PPO_VALUE_COEFF,
@@ -53,7 +55,7 @@ logger = setup_logging("train", log_file="train.log")
 # ─────────────────────────────────────────────────
 
 class RolloutBuffer:
-    """Simple buffer for one-step (bandit) rollouts."""
+    """Buffer for multi-step MDP rollouts with GAE advantage estimation."""
 
     def __init__(self):
         self.obs: List[np.ndarray] = []
@@ -61,29 +63,45 @@ class RolloutBuffer:
         self.log_probs: List[float] = []
         self.rewards: List[float] = []
         self.values: List[float] = []
+        self.dones: List[float] = []   # 1.0 if episode ended at this step
 
-    def store(self, obs, action, log_prob, reward, value):
+    def store(self, obs, action, log_prob, reward, value, done: bool):
         self.obs.append(obs)
         self.actions.append(action)
         self.log_probs.append(log_prob)
         self.rewards.append(reward)
         self.values.append(value)
+        self.dones.append(float(done))
 
-    def get(self, device: str = "cpu"):
-        """Return tensors suitable for PPO update."""
-        obs_t = torch.as_tensor(np.array(self.obs), dtype=torch.float32, device=device)
-        act_t = torch.as_tensor(np.array(self.actions), dtype=torch.long, device=device)
+    def get(self, device: str = "cpu", last_value: float = 0.0):
+        """Return tensors for PPO update using GAE(γ, λ)."""
+        obs_t  = torch.as_tensor(np.array(self.obs),       dtype=torch.float32, device=device)
+        act_t  = torch.as_tensor(np.array(self.actions),   dtype=torch.long,    device=device)
         logp_t = torch.as_tensor(np.array(self.log_probs), dtype=torch.float32, device=device)
-        rew_t = torch.as_tensor(np.array(self.rewards), dtype=torch.float32, device=device)
-        val_t = torch.as_tensor(np.array(self.values), dtype=torch.float32, device=device)
 
-        # Advantages (one-step: A = r - V)
-        adv_t = rew_t - val_t
-        # Normalise advantages
+        rewards = np.array(self.rewards, dtype=np.float64)
+        values  = np.array(self.values,  dtype=np.float64)
+        dones   = np.array(self.dones,   dtype=np.float64)
+        T = len(rewards)
+
+        # GAE computation (handles episode boundaries via done masking)
+        advantages = np.zeros(T, dtype=np.float64)
+        gae = 0.0
+        for t in reversed(range(T)):
+            next_non_terminal = 1.0 - dones[t]
+            next_value = last_value if t == T - 1 else values[t + 1]
+            next_value = next_value * next_non_terminal   # zero at episode end
+            delta = rewards[t] + PPO_GAMMA * next_value - values[t]
+            gae = delta + PPO_GAMMA * PPO_GAE_LAMBDA * next_non_terminal * gae
+            advantages[t] = gae
+
+        returns = advantages + values
+
+        adv_t = torch.as_tensor(advantages, dtype=torch.float32, device=device)
+        ret_t = torch.as_tensor(returns,    dtype=torch.float32, device=device)
+
+        # Normalise advantages for stable policy gradient
         adv_t = (adv_t - adv_t.mean()) / (adv_t.std() + 1e-8)
-
-        # Returns (= rewards for one-step episodes)
-        ret_t = rew_t
 
         return obs_t, act_t, logp_t, adv_t, ret_t
 
@@ -93,6 +111,7 @@ class RolloutBuffer:
         self.log_probs.clear()
         self.rewards.clear()
         self.values.clear()
+        self.dones.clear()
 
     def __len__(self):
         return len(self.obs)
@@ -123,6 +142,14 @@ def ppo_update(
     total_v_loss = 0.0
     total_ent = 0.0
     num_updates = 0
+
+    # Normalise returns so the value-loss MSE is scale-invariant.
+    # Without this, a single degenerate rollout (reward ≪ normal) causes an
+    # enormous value-loss spike that blows up the value function and then the
+    # policy — the root cause of the H2/G2 policy collapse at ~700–900k steps.
+    # Advantages are already normalised in buffer.get(); this normalises the
+    # target separately so the two remain consistent.
+    returns = (returns - returns.mean()) / (returns.std() + 1e-6)
 
     for _ in range(epochs):
         indices = np.arange(n)
@@ -194,7 +221,11 @@ def train(
     best_model_path: str = "",
     final_model_path: str = "",
     resume_path: str = "",
+    resume_step: int = 0,
     eval_interval: int = 0,
+    use_bg_load: bool = True,
+    large_graph_size: int = 7,
+    ppo_epochs: int = PPO_EPOCHS,
 ) -> nn.Module:
     """Train the PPO agent. Pass --variable-networks or --all-networks; saves best checkpoint."""
     set_seed(seed)
@@ -253,6 +284,7 @@ def train(
                     inject_node_profiles=node_profiles,
                     inject_link_profiles=link_profiles,
                     network_id=global_idx,
+                    use_bg_load=use_bg_load,
                 )
                 envs.append(env)
                 global_idx += 1
@@ -288,6 +320,7 @@ def train(
                 inject_node_profiles=node_profiles,
                 inject_link_profiles=link_profiles,
                 network_id=net_idx,
+                use_bg_load=use_bg_load,
             )
             envs.append(env)
         assert len(envs) > 0, "No DiSNet networks found!"
@@ -357,7 +390,26 @@ def train(
 
     _curve_csv_path      = best_path.parent / "learning_curve.csv"
     _curve_header_written = _curve_csv_path.exists()
-    _next_eval_step      = _eval_interval
+    _next_eval_step      = _eval_interval  # corrected after resume below
+
+    def _truncate_curve_csv(up_to_step: int):
+        """Remove rows with step > up_to_step from the learning curve CSV so that
+        a resume does not create duplicate step entries."""
+        if not _curve_csv_path.exists():
+            return
+        import csv as _csv
+        with open(_curve_csv_path, "r", newline="") as _rf:
+            reader = _csv.DictReader(_rf)
+            kept = [r for r in reader if int(r["step"]) <= up_to_step]
+            fieldnames = reader.fieldnames
+        if fieldnames is None:
+            return
+        with open(_curve_csv_path, "w", newline="") as _wf:
+            writer = _csv.DictWriter(_wf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(kept)
+        logger.info("learning_curve.csv truncated to step<=%d (%d rows kept)",
+                    up_to_step, len(kept))
 
     # ── Model ──
     obs_d = ref_env.observation_space.shape[0]
@@ -373,6 +425,8 @@ def train(
     hub_history     = deque(maxlen=100)
     distinct_history = deque(maxlen=100)
     groups_history  = deque(maxlen=100)
+    load_history    = deque(maxlen=100)   # mean ρ per episode (MMPP)
+    frac_high_history = deque(maxlen=100) # fraction of nodes in HIGH state
 
     global_step = 0
     rollout_count = 0
@@ -382,14 +436,40 @@ def train(
     _resume = resume_path or (str(latest_path) if latest_path.exists() else "")
     if _resume:
         _ckpt = torch.load(_resume, map_location=device, weights_only=False)
-        ac.load_state_dict(_ckpt["model"])
-        optimizer.load_state_dict(_ckpt["optimizer"])
-        global_step   = _ckpt.get("global_step", 0)
-        rollout_count = _ckpt.get("rollout_count", 0)
-        best_reward   = _ckpt.get("best_reward", -float("inf"))
+        # ppo_latest.pt is a full dict; best.pt / final.pt are bare state_dicts.
+        if isinstance(_ckpt, dict) and "model" in _ckpt:
+            ac.load_state_dict(_ckpt["model"])
+            optimizer.load_state_dict(_ckpt["optimizer"])
+            global_step   = _ckpt.get("global_step", 0)
+            rollout_count = _ckpt.get("rollout_count", 0)
+            best_reward   = _ckpt.get("best_reward", -float("inf"))
+        else:
+            # Bare state_dict (best.pt / final.pt) — restore weights only.
+            ac.load_state_dict(_ckpt)
+            if resume_step:
+                global_step   = resume_step
+                rollout_count = resume_step // rollout_steps
+                logger.warning("Checkpoint is a bare state_dict. Resuming weights only; "
+                               "step counter set to --resume-step=%d.", resume_step)
+            else:
+                logger.warning("Checkpoint is a bare state_dict (no optimizer state). "
+                               "Resuming weights only; step counter resets to 0. "
+                               "Pass --resume-step to preserve progress.")
         logger.info("Resumed from %s  (step=%d, best_reward=%.4f)", _resume, global_step, best_reward)
+        # Trim the CSV so future evals don't duplicate already-recorded steps.
+        _truncate_curve_csv(global_step)
+        _curve_header_written = _curve_csv_path.exists()
+        # Advance _next_eval_step past the already-completed steps so eval
+        # doesn't fire on every rollout immediately after resuming.
+        while _next_eval_step <= global_step:
+            _next_eval_step += _eval_interval
     rollout_eps: list = []
     n_envs = len(envs)
+
+    # Per-env state tracking for multi-step episodes.
+    # True = this env needs a reset before the next step.
+    _env_obs:  List[Optional[np.ndarray]] = [None] * n_envs
+    _env_done: List[bool]                 = [True] * n_envs
 
     # ── Env-index → topology family lookup ──
     # Built from _topo_env_ranges when doing mixed training; falls back to "ba".
@@ -409,15 +489,16 @@ def train(
     for _tm, (_s, _e) in (_topo_env_ranges.items() if variable_networks and topology_models
                           else [("ba", (0, len(envs)))]):
         _slice_weights = np.array(
-            [2.0 if getattr(envs[i], "num_nodes", 0) >= 7 else 1.0 for i in range(_s, _e)],
+            [2.0 if getattr(envs[i], "num_nodes", 0) >= large_graph_size else 1.0
+             for i in range(_s, _e)],
             dtype=np.float64,
         )
         # Normalise within topology so each family contributes 1/_n_topos of total weight
         _slice_weights /= _slice_weights.sum() * _n_topos
         _env_weights[_s:_e] = _slice_weights
     logger.info(
-        "Env sampling: %d topologies × %d envs each (approx); n<7 w=1, n≥7 w=2 within family",
-        _n_topos, len(envs) // max(_n_topos, 1),
+        "Env sampling: %d topologies × %d envs each (approx); n<%d w=1, n≥%d w=2 within family",
+        _n_topos, len(envs) // max(_n_topos, 1), large_graph_size, large_graph_size,
     )
 
     logger.info("Starting PPO training  |  timesteps=%d  rollout=%d  lr=%.1e  envs=%d",
@@ -471,15 +552,23 @@ def train(
         # ── Collect rollout ──
         buffer.clear()
         rollout_eps = []
+        _last_next_obs = None
+        _last_done     = True
         for _ in range(rollout_steps):
             env_idx = np.random.choice(n_envs, p=_env_weights)
             env = envs[env_idx]
             _topo_name = _env_topo[env_idx]
-            obs, _ = env.reset()
+
+            # Reset this env if its last episode has ended
+            if _env_done[env_idx]:
+                _env_obs[env_idx], _ = env.reset()
+
+            obs   = _env_obs[env_idx]
             obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
             action, log_prob, value = ac.act(obs_t)
 
-            _, reward, _, _, info = env.step(action.cpu().numpy())
+            next_obs, reward, terminated, truncated, info = env.step(action.cpu().numpy())
+            done = terminated or truncated
 
             buffer.store(
                 obs,
@@ -487,50 +576,71 @@ def train(
                 log_prob.item(),
                 reward,
                 value.item(),
+                done,
             )
+
+            _env_done[env_idx] = done
+            _env_obs[env_idx]  = next_obs
+            _last_next_obs     = next_obs
+            _last_done         = done
+
             reward_history.append(reward)
             latency_history.append(info["latency_ms"])
             hub_history.append(info.get("hub_node", -1))
             distinct_history.append(info.get("num_distinct_nodes", 0))
+            load_history.append(info.get("mean_node_load", 0.0))
+            frac_high_history.append(info.get("frac_high_load", 0.0))
             n_active_groups = sum(1 for gs in info.get("group_sizes", []) if gs > 0)
             groups_history.append(n_active_groups)
 
-            # ── Per-episode summary ──
-            _g_sizes = info.get("group_sizes", [])
-            _chunks  = info.get("chunks", [])
-            _assign  = info.get("assignment", [])
-            _workers = sorted(set(
-                w
-                for g, gs in enumerate(_g_sizes) if gs > 0
-                for w in (_assign[g][: _chunks[g]] if g < len(_assign) and g < len(_chunks) else [])
-            ))
-            rollout_eps.append({
-                "hub":     info.get("hub_node", -1),
-                "workers": _workers,
-                "groups":  sum(1 for gs in _g_sizes if gs > 0),
-                "lat_ms":  info.get("latency_ms", 0.0),
-                "reward":  reward,
-                "n_total": info.get("num_nodes", "?"),
-                "net_id":  info.get("network_id", "?"),
-                "topo":    _topo_name,
-                "g_sizes": _g_sizes,
-                "chunks":  info.get("chunks", []),
-                "assign":  info.get("assignment", []),
-                "nb":      info.get("node_util_bonus", 0.0),
-                "vb":      info.get("vsplit_bonus", 0.0),
-                "mp":      info.get("memory_penalty", 0.0),
-                "conn_p":  info.get("conn_penalty", 0.0),
-                # Path/hub diagnostic info
-                "src":        info.get("src_node", -1),
-                "dst":        info.get("dst_node", -1),
-                "path":       list(info.get("path_nodes", [])),
-                "hub_scores": info.get("hub_scores_norm", np.array([])),
-            })
+            # ── Per-episode summary (only at episode end) ──
+            if done:
+                _g_sizes = info.get("group_sizes", [])
+                _chunks  = info.get("chunks", [])
+                _assign  = info.get("assignment", [])
+                _workers = sorted(set(
+                    w
+                    for g, gs in enumerate(_g_sizes) if gs > 0
+                    for w in (_assign[g][: _chunks[g]] if g < len(_assign) and g < len(_chunks) else [])
+                ))
+                rollout_eps.append({
+                    "hub":     info.get("hub_node", -1),
+                    "workers": _workers,
+                    "groups":  sum(1 for gs in _g_sizes if gs > 0),
+                    "lat_ms":  info.get("latency_ms", 0.0),
+                    "reward":  reward,
+                    "n_total": info.get("num_nodes", "?"),
+                    "net_id":  info.get("network_id", "?"),
+                    "topo":    _topo_name,
+                    "g_sizes": _g_sizes,
+                    "chunks":  info.get("chunks", []),
+                    "assign":  info.get("assignment", []),
+                    "nb":      info.get("node_util_bonus", 0.0),
+                    "vb":      info.get("vsplit_bonus", 0.0),
+                    "mp":      info.get("memory_penalty", 0.0),
+                    "conn_p":  info.get("conn_penalty", 0.0),
+                    # Path/hub diagnostic info
+                    "src":        info.get("src_node", -1),
+                    "dst":        info.get("dst_node", -1),
+                    "path":       list(info.get("path_nodes", [])),
+                    "hub_scores": info.get("hub_scores_norm", np.array([])),
+                })
 
             global_step += 1
 
+        # ── Bootstrap value for GAE (V of state after last collected step) ──
+        if _last_done or _last_next_obs is None:
+            _last_value = 0.0
+        else:
+            with torch.no_grad():
+                _last_obs_t = torch.as_tensor(
+                    _last_next_obs, dtype=torch.float32, device=device
+                )
+                _, _, _lv = ac.act(_last_obs_t)
+                _last_value = _lv.item()
+
         # ── PPO update ──
-        obs_b, act_b, logp_b, adv_b, ret_b = buffer.get(device)
+        obs_b, act_b, logp_b, adv_b, ret_b = buffer.get(device, _last_value)
         losses = ppo_update(
             ac,
             optimizer,
@@ -542,6 +652,7 @@ def train(
             clip_eps=clip_eps,
             entropy_coeff=entropy_coeff,
             batch_size=batch_size,
+            epochs=ppo_epochs,
         )
 
         rollout_count += 1
@@ -552,6 +663,8 @@ def train(
         mean_dist   = np.mean(distinct_history)
         mean_groups = np.mean(groups_history) if groups_history else 0.0
         vsplit_rate = float(np.mean([g > 1 for g in groups_history])) if groups_history else 0.0
+        mean_load   = float(np.mean(load_history)) if load_history else 0.0
+        frac_high   = float(np.mean(frac_high_history)) if frac_high_history else 0.0
 
         # ── W&B logging (every rollout, not gated by log_interval) ──
         if _use_wandb:
@@ -561,6 +674,8 @@ def train(
                 "rollout/mean_groups":        mean_groups,
                 "rollout/vsplit_rate_pct":    vsplit_rate * 100,
                 "rollout/mean_distinct_nodes": mean_dist,
+                "rollout/mean_node_load":     mean_load,
+                "rollout/frac_high_load_pct": frac_high * 100,
                 "train/policy_loss":          losses["policy_loss"],
                 "train/value_loss":           losses["value_loss"],
                 "train/entropy":              losses["entropy"],
@@ -579,11 +694,12 @@ def train(
             warn_str = "  ⚠ " + " ".join(warns) if warns else ""
             logger.info(
                 "step=%-7d  rollout=%-4d │ rew=%-7.2f lat=%-8.1fms │ "
-                "grp=%.1f(%.0f%%vsplit) nodes=%.1f │ "
+                "grp=%.1f(%.0f%%vsplit) nodes=%.1f │ load=%.2f(%.0f%%hi) │ "
                 "pg=%.3f v=%.3f H=%.1f%s",
                 global_step, rollout_count,
                 mean_rew, mean_lat,
                 mean_groups, vsplit_rate * 100, mean_dist,
+                mean_load, frac_high * 100,
                 losses["policy_loss"], losses["value_loss"], losses["entropy"],
                 warn_str,
             )
@@ -690,7 +806,14 @@ def train(
         # ── Checkpoint ──
         if mean_rew > best_reward:
             best_reward = mean_rew
-            torch.save(ac.state_dict(), best_path)
+            torch.save({
+                "model":         ac.state_dict(),
+                "optimizer":     optimizer.state_dict(),
+                "global_step":   global_step,
+                "rollout_count": rollout_count,
+                "best_reward":   best_reward,
+                "model_arch":    "gnn",
+            }, best_path)
             logger.info("  ✓ New best model saved (reward=%.4f)", best_reward)
 
         # ── Periodic latest checkpoint (every 50 rollouts) for resume support ──
@@ -705,7 +828,14 @@ def train(
             }, latest_path)
 
     # Final save
-    torch.save(ac.state_dict(), final_path)
+    torch.save({
+        "model":         ac.state_dict(),
+        "optimizer":     optimizer.state_dict(),
+        "global_step":   global_step,
+        "rollout_count": rollout_count,
+        "best_reward":   best_reward,
+        "model_arch":    "gnn",
+    }, final_path)
     logger.info("Training complete.  Final model → %s", final_path)
 
     if _use_wandb:
@@ -755,9 +885,22 @@ def parse_args():
                         help="Final model path relative to checkpoints/ (optional override).")
     parser.add_argument("--resume", type=str, default="",
                         help="Path to a ppo_latest.pt checkpoint to resume training from.")
+    parser.add_argument("--resume-step", type=int, default=0,
+                        help="Override starting global_step when resuming from a bare state_dict "
+                             "checkpoint (best.pt / final.pt). Has no effect when resuming from "
+                             "a full ppo_latest.pt checkpoint (step is read from the file).")
     parser.add_argument("--eval-interval", type=int, default=0,
                         help="Steps between seen-performance evaluations (0 = auto ~500k). "
                              "Set to e.g. 10000 for smoke tests.")
+    parser.add_argument("--no-bg-load", action="store_true", default=False,
+                        help="Disable MMPP background compute load (current_load=0, slowdown=1). "
+                             "Use when resuming pre-MMPP checkpoints to keep reward signal consistent.")
+    parser.add_argument("--large-graph-size", type=int, default=7,
+                        help="Minimum node count to receive 2× sampling weight (default: 7). "
+                             "Lower to 6 to include n=6 graphs in the large-graph boost.")
+    parser.add_argument("--ppo-epochs", type=int, default=PPO_EPOCHS,
+                        help="PPO update epochs per rollout (default: %(default)s). "
+                             "Increase to 8 to extract more signal from noisy large-graph samples.")
     return parser.parse_args()
 
 
@@ -782,5 +925,9 @@ if __name__ == "__main__":
         best_model_path=args.best_model_path,
         final_model_path=args.final_model_path,
         resume_path=args.resume,
+        resume_step=args.resume_step,
         eval_interval=args.eval_interval,
+        use_bg_load=not args.no_bg_load,
+        large_graph_size=args.large_graph_size,
+        ppo_epochs=args.ppo_epochs,
     )

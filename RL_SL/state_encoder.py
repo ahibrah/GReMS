@@ -19,8 +19,9 @@ The observation is split into two complementary parts:
 
 Observation blocks
 ------------------
-1. Node stats     – mean, std, min, max of [compute_capacity, current_load, degree]
-                    → 4 × 3 = 12 dims
+1. Node stats     – mean, std, min, max of [compute_capacity, current_load,
+                    effective_capacity, degree]
+                    → 4 × 4 = 16 dims
 2. Link stats     – mean, std, min, max of [bandwidth, latency] for all pairs
                     → 4 × 2 = 8 dims
 3. Topology meta  – [num_nodes_norm, edge_density, mean/min/max_degree_norm]
@@ -33,9 +34,11 @@ Observation blocks
                     diameter, degree stats (max/min/std), triangle density,
                     algebraic connectivity.
                     → TOPO_STRUCT_DIM = 15 dims
-6. Per-node feats – [compute_capacity_norm, current_load, degree_norm] per slot,
-                    zero-padded to MAX_NODES slots
-                    → MAX_NODES × 3 = 60 dims
+6. Per-node feats – [compute_capacity_norm, current_load, effective_capacity_norm,
+                    degree_norm] per slot, zero-padded to MAX_NODES slots.
+                    effective_capacity = compute_capacity * (1 - current_load),
+                    directly encoding how much usable compute each node offers now.
+                    → MAX_NODES × 4 = 80 dims
 7. Adjacency UTri – upper-triangle of binary adjacency matrix, zero-padded to
                     MAX_NODES × MAX_NODES, flattened
                     → MAX_NODES*(MAX_NODES-1)//2 = 190 dims
@@ -48,12 +51,14 @@ Observation blocks
                     normalised by the network maximum.
                     → MAX_NODES × 2 = 40 dims
 
-9. Layer split costs – activation_size at each of the NUM_LAYERS=21 possible
-                    split boundaries, normalised to [0, 1] by the maximum.
-                    Teaches the agent to prefer splitting after MaxPool layers
-                    (small activation → cheap transfer) over splitting after
-                    Conv layers (large activation → expensive transfer).
-                    → NUM_LAYERS = 21 dims
+9. Layer split costs – [activation_size_norm, cumulative_flops_fraction] at each
+                    of the NUM_LAYERS=21 possible split boundaries.
+                    activation_size_norm: normalised to [0,1] by maximum — guides
+                    cheap transfer-point selection (low after MaxPool).
+                    cumulative_flops_fraction: fraction of total VGG-16 FLOPs
+                    completed after layer i — guides proportional chunk allocation
+                    (heavy groups need more workers).
+                    → NUM_LAYERS × 2 = 42 dims
 
 10. Bottleneck BW   – pairwise min-path-bandwidth upper triangle, same layout as
                     Block 7 adjacency. Entry (i,j) = min bandwidth on the
@@ -63,7 +68,8 @@ Observation blocks
                     e.g. nodes 1 and 4 connected via a 16 Mbit/s link.
                     → MAX_NODES*(MAX_NODES-1)//2 = 190 dims
 
-Total (default): 12 + 8 + 5 + 12 + 15 + 60 + 190 + 40 + 21 + 190 = 553 dims
+Total (default): 16 + 8 + 5 + 12 + 15 + 80 + 190 + 40 + 42 + 190 = 598 dims
+  (vs 553 dims previously: +4 node stats, +20 per-node, +21 layer split costs)
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -71,6 +77,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from config import (
+    MAX_CHUNKS,
     MAX_GROUPS,
     MAX_NODES,
     BW_CONNECTED_THRESHOLD,
@@ -81,7 +88,7 @@ from config import (
 # Block sizes (kept as module constants for easy import)
 # ─────────────────────────────────────────────────────
 _N_STATS       = 4          # mean, std, min, max
-_NODE_FEATS    = 3          # compute_capacity, current_load, degree
+_NODE_FEATS    = 4          # compute_capacity, current_load, effective_capacity, degree
 _LINK_FEATS    = 2          # bandwidth, latency
 MODEL_FEAT_DIM  = 2          # cumulative_flops, activation_size per group
 # Block 5: structural graph features.
@@ -90,15 +97,23 @@ MODEL_FEAT_DIM  = 2          # cumulative_flops, activation_size per group
 # "5 sizes × 3 topologies" and caused memorisation, not generalisation).
 TOPO_STRUCT_DIM = 15        # structural feature vector size for Block 5
 
-NODE_STAT_DIM        = _N_STATS * _NODE_FEATS                # 12
+NODE_STAT_DIM        = _N_STATS * _NODE_FEATS                # 16
 LINK_STAT_DIM        = _N_STATS * _LINK_FEATS                # 8
 TOPO_META_DIM        = 5                                     # num_nodes_norm, density, deg×3
 MODEL_DIM            = MAX_GROUPS * MODEL_FEAT_DIM           # 12
-PER_NODE_DIM         = MAX_NODES * _NODE_FEATS               # 60  (padded per-node feats)
+PER_NODE_DIM         = MAX_NODES * _NODE_FEATS               # 80  (padded per-node feats)
 ADJ_DIM              = MAX_NODES * (MAX_NODES - 1) // 2     # 190 (upper-triangle adjacency)
 PATH_HUB_DIM         = MAX_NODES * 2                        # 40  (Block 8)
-LAYER_SPLIT_COST_DIM = 21                                    # 21  (Block 9: one per VGG-16 layer)
+LAYER_SPLIT_COST_DIM = 21 * 2                                # 42  (Block 9: activation + flops per layer)
 BOTTLENECK_BW_DIM    = MAX_NODES * (MAX_NODES - 1) // 2     # 190 (Block 10: pairwise min-path-BW)
+
+# Block 11: previous action (normalised to [0,1] per component).
+# Lets the agent condition on its last decision so it can learn to stay or
+# relocate based on how much the network state has changed since last step.
+# Layout matches ActionSpec.multi_discrete_nvec:
+#   1 (num_groups) + MAX_GROUPS (vert_weights) + MAX_GROUPS (chunks)
+#   + 1 (hub) + MAX_GROUPS*MAX_CHUNKS (assignment)
+PREV_ACTION_DIM = 1 + MAX_GROUPS + MAX_GROUPS + 1 + MAX_GROUPS * MAX_CHUNKS   # 134
 
 
 def state_dim(max_groups: int = MAX_GROUPS) -> int:
@@ -114,6 +129,7 @@ def state_dim(max_groups: int = MAX_GROUPS) -> int:
         + PATH_HUB_DIM
         + LAYER_SPLIT_COST_DIM   # Block 9: per-layer split costs
         + BOTTLENECK_BW_DIM      # Block 10: pairwise min-path-bandwidth
+        + PREV_ACTION_DIM        # Block 11: previous action
     )
 
 
@@ -136,7 +152,10 @@ def encode_node_stats(
     """
     Aggregate node features into a topology-size-invariant vector.
 
-    Per-node raw features: [compute_capacity, current_load, degree]
+    Per-node raw features: [compute_capacity, current_load, effective_capacity, degree]
+    effective_capacity = compute_capacity * (1 - current_load): directly encodes
+    available compute after accounting for background load, so the critic can
+    condition per-load-state and reduce reward variance.
     Output: [mean, std, min, max] for each feature  →  shape (NODE_STAT_DIM,)
     """
     num_nodes = len(node_profiles)
@@ -150,10 +169,12 @@ def encode_node_stats(
 
     comp = np.array([n["compute_capacity"] for n in node_profiles], dtype=np.float32)
     load = np.array([n["current_load"]     for n in node_profiles], dtype=np.float32)
+    eff  = comp * (1.0 - load)   # effective_capacity
 
     return np.concatenate([
         _aggregate(comp),
         _aggregate(load),
+        _aggregate(eff),
         _aggregate(degrees),
     ])
 
@@ -333,14 +354,19 @@ def encode_per_node_features(
     """
     Per-node feature vector, zero-padded to *max_nodes* slots.
 
-    Each node slot contains: [compute_capacity_norm, current_load, degree_norm]
-      - compute_capacity_norm : capacity / max_capacity_in_network  → [0, 1]
-      - current_load          : raw load value                       → [0, 1]
-      - degree_norm           : undirected degree / (max_nodes - 1) → [0, 1]
+    Each node slot contains:
+      [compute_capacity_norm, current_load, effective_capacity_norm, degree_norm]
+      - compute_capacity_norm  : capacity / max_capacity_in_network  → [0, 1]
+      - current_load           : raw load value                       → [0, 1]
+      - effective_capacity_norm: compute_capacity * (1 - load) / max_eff → [0, 1]
+                                 directly encodes available compute right now,
+                                 so the GNN can route work away from loaded nodes
+                                 without learning the nonlinear load interaction.
+      - degree_norm            : undirected degree / (max_nodes - 1) → [0, 1]
 
     Node slots beyond len(node_profiles) are zero-padded (indicating absence).
 
-    Shape: (max_nodes * 3,) = (PER_NODE_DIM,)
+    Shape: (max_nodes * 4,) = (PER_NODE_DIM,)
     """
     n = len(node_profiles)
     bw  = np.asarray(link_profiles["bandwidth"], dtype=np.float32)
@@ -350,17 +376,20 @@ def encode_per_node_features(
 
     comp = np.array([nd["compute_capacity"] for nd in node_profiles], dtype=np.float32)
     load = np.array([nd["current_load"]     for nd in node_profiles], dtype=np.float32)
+    eff  = comp * (1.0 - load)   # effective_capacity
 
     max_comp   = comp.max() if comp.max() > 0 else 1.0
+    max_eff    = eff.max()  if eff.max()  > 0 else 1.0
     max_degree = max(max_nodes - 1, 1)
 
-    out = np.zeros((max_nodes, 3), dtype=np.float32)
+    out = np.zeros((max_nodes, 4), dtype=np.float32)
     for i in range(min(n, max_nodes)):
-        out[i, 0] = comp[i]    / max_comp      # compute capacity (normalised)
-        out[i, 1] = load[i]                    # current load (already [0,1])
-        out[i, 2] = degrees[i] / max_degree    # degree (normalised)
+        out[i, 0] = comp[i] / max_comp      # compute capacity (normalised)
+        out[i, 1] = load[i]                 # current load (already [0,1])
+        out[i, 2] = eff[i]  / max_eff       # effective capacity (normalised)
+        out[i, 3] = degrees[i] / max_degree # degree (normalised)
 
-    return out.flatten()   # shape (max_nodes * 3,)
+    return out.flatten()   # shape (max_nodes * 4,)
 
 
 def encode_adjacency(
@@ -510,21 +539,33 @@ def _encode_topo_structural(
 
 def encode_layer_split_costs(layer_profiles: List[Dict]) -> np.ndarray:
     """
-    Block 9: Per-layer activation size normalised to [0, 1].
+    Block 9: Per-layer [activation_size_norm, cumulative_flops_fraction].
 
-    The value at index i represents the transfer cost if a group boundary is
-    placed after layer i+1 (i.e., the feature map that must be sent to the
-    next group).  Low values (after MaxPool layers) are cheap split points;
-    high values (after Conv layers with large spatial output) are expensive.
+    activation_size_norm: transfer cost if a group boundary is placed after
+      layer i — low after MaxPool (cheap), high after Conv (expensive).
 
-    Shape: (LAYER_SPLIT_COST_DIM,) = (21,)
+    cumulative_flops_fraction: fraction of total VGG-16 FLOPs completed after
+      layer i.  Tells the agent how compute-heavy each group segment is so it
+      can allocate parallel chunks proportionally to group workload.
+      Example: layers 0-4 = 51% of FLOPs → group 1 deserves ~half the workers.
+
+    Shape: (LAYER_SPLIT_COST_DIM,) = (42,)  [21 layers × 2 features]
     """
     costs = np.array(
         [float(lp.get("activation_size", 0)) for lp in layer_profiles],
         dtype=np.float32,
     )
     max_cost = costs.max() if costs.max() > 0 else 1.0
-    return (costs / max_cost).astype(np.float32)
+    act_norm = costs / max_cost
+
+    flops = np.array(
+        [float(lp.get("flops", 0)) for lp in layer_profiles],
+        dtype=np.float32,
+    )
+    total_flops = flops.sum() if flops.sum() > 0 else 1.0
+    cumul_flops = np.cumsum(flops) / total_flops   # fraction in [0, 1]
+
+    return np.stack([act_norm, cumul_flops], axis=1).flatten().astype(np.float32)
 
 
 def encode_bottleneck_bw(
@@ -596,6 +637,8 @@ def encode_state(
     graph=None,
     src_node: int = 0,
     dst_node: int = 0,
+    # Block 11: previous action (normalised floats in [0,1], length PREV_ACTION_DIM)
+    prev_action: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Build the fixed-size state vector (342 dims by default).
@@ -664,6 +707,18 @@ def encode_state(
     # opposite sides of a group boundary due to bandwidth-bottleneck paths.
     bottleneck_bw = encode_bottleneck_bw(link_profiles, _max_n)
 
+    # ── Block 11: previous action ──
+    # Normalised action vector from the previous MDP step so the agent can
+    # condition on its last decision (stay vs. relocate).
+    if prev_action is not None:
+        prev_act = np.asarray(prev_action, dtype=np.float32).ravel()
+        if len(prev_act) < PREV_ACTION_DIM:
+            prev_act = np.pad(prev_act, (0, PREV_ACTION_DIM - len(prev_act)))
+        else:
+            prev_act = prev_act[:PREV_ACTION_DIM]
+    else:
+        prev_act = np.zeros(PREV_ACTION_DIM, dtype=np.float32)
+
     return np.concatenate([
         node_stats,
         link_stats,
@@ -675,6 +730,7 @@ def encode_state(
         path_hub,
         split_costs,
         bottleneck_bw,
+        prev_act,
     ]).astype(np.float32)
 
 

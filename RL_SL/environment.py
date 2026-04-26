@@ -1,14 +1,21 @@
 """
 environment.py – Gymnasium environment for split-inference optimisation.
 
-``SplitEnv`` is a **one-step (contextual-bandit)** environment:
-  1. ``reset()`` samples a new system state (randomised node loads, link
-     conditions, etc.) and returns the encoded observation.
+``SplitEnv`` is a **multi-step MDP** environment:
+  1. ``reset()`` samples a new system state, resets the episode counter,
+     advances both the MMPP compute-load chains and the G-E link-BW chains
+     once (so each episode begins with a fresh but coherent channel state),
+     and returns obs_0.
   2. ``step(action)`` decodes the action into a split plan, estimates
-     latency, and returns  ``(obs, reward, terminated=True, truncated=False, info)``.
+     latency, and returns the next observation.  Network dynamics do NOT
+     advance inside step() — node loads and link BW are stable for the
+     full episode.  This keeps the return predictable for the critic and
+     matches the physical assumption that IoT link quality is coherent
+     over the duration of a single inference run (7–26 s).
+     Episodes terminate after EPISODE_LENGTH steps.
 
-Because every episode has exactly one decision, the discount factor γ
-should be set to 1.0 and GAE λ is irrelevant.
+The discount factor γ=0.99 and GAE λ=0.95 are appropriate for this
+multi-step setting (see config.py).
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +24,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from network_dynamics import ComputeLoadModel, LinkBWModel
 from config import (
     ALPHA,
     MAX_CHUNKS,
@@ -34,6 +42,8 @@ from config import (
     MAX_LAYERS_PER_NODE,
     MEMORY_OVERLOAD_PENALTY,
     MAX_NODES,
+    EPISODE_LENGTH,
+    ROUTING_QUALITY_BONUS,
 )
 # Curriculum annealing defaults (overridden by train.py via env.connectivity_penalty_beta)
 from config import CONN_PENALTY_START as _CONN_PENALTY_START
@@ -80,6 +90,7 @@ class SplitEnv(gym.Env):
         inject_node_profiles: Optional[list] = None,
         inject_link_profiles: Optional[dict] = None,
         network_id: Optional[int] = None,
+        use_bg_load: bool = True,
     ):
         """
         network_id is encoded in the observation so the agent can learn
@@ -96,6 +107,7 @@ class SplitEnv(gym.Env):
         self._inject_node_profiles = inject_node_profiles
         self._inject_link_profiles = inject_link_profiles
         self._network_id = network_id
+        self._use_bg_load = use_bg_load
         # Graph-level state (set by reset; used for path/hub-candidate features)
         self._graph = None
         self._src_node: int = 0
@@ -145,12 +157,29 @@ class SplitEnv(gym.Env):
         else:
             self._np_random = np.random.default_rng()
 
+        # Background compute load model (MMPP, per-node independent chains)
+        self._load_model = ComputeLoadModel(
+            num_nodes=self.num_nodes, rng=self._np_random
+        )
+        # Link bandwidth dynamics model (G-E, per-link independent chains)
+        self._link_bw_model = LinkBWModel(
+            num_nodes=self.num_nodes, rng=self._np_random
+        )
+        self._link_bw_initialized = False   # first reset() hard-inits; rest accumulate
+        # MDP episode state
+        self._step_count: int = 0
+        self._prev_action: Optional[np.ndarray] = None
+
         # Curriculum connectivity penalty — updated externally by train.py
         self.connectivity_penalty_beta: float = _CONN_PENALTY_START
 
         # State cache
         self._current_obs: Optional[np.ndarray] = None
-        # Adjacency (binary connectivity matrix) – computed in reset()
+        # Base adjacency: original physical topology (BW > 0), fixed per episode.
+        # Used for action decoding and connectivity penalty — MMPP never severs edges.
+        self._base_adjacency: Optional[np.ndarray] = None
+        # Current adjacency: MMPP-degraded (BW > threshold). Used for observation
+        # features only — the agent sees degraded links and learns to avoid them.
         self._adjacency: Optional[np.ndarray] = None
 
     # ─────────────────────────────────────────
@@ -174,14 +203,49 @@ class SplitEnv(gym.Env):
             self._np_random = np.random.default_rng(seed)
 
         # ── Refresh node & link profiles ──
-        # Always randomise load; optionally re-randomise topology
+        # Both MMPP compute load and G-E link BW are advanced once here at
+        # reset so each episode starts with a fresh but coherent channel state.
+        # Channel conditions are stable for the full episode (no advances in step()).
+        if self._use_bg_load:
+            self._load_model.resize(self.num_nodes)
+            self._load_model.advance()  # advance once per episode (stable within episode)
         self.node_profiles = self._sample_node_profiles()
         if self._inject_link_profiles is None:
             raise RuntimeError(
                 "No link profiles injected. Pass inject_link_profiles from "
                 "generate_profiles_from_disnet_graph()."
             )
-        self.link_profiles = self._inject_link_profiles
+        # Working copy so step() can overwrite bandwidth without mutating the
+        # injected static profiles.
+        self.link_profiles = dict(self._inject_link_profiles)
+
+        # Initialise link BW model from base topology, then advance one G-E
+        # step so the episode starts with a realistic (non-all-GOOD) channel.
+        # The channel state is held fixed for all EPISODE_LENGTH steps; advance()
+        # is NOT called inside step() — see module docstring.
+        base_bw = np.array(self.link_profiles["bandwidth"], dtype=np.float32)
+        self._link_bw_model.resize(self.num_nodes)
+        if not self._link_bw_initialized:
+            # First episode: hard-init so chain starts from all-GOOD base state
+            self._link_bw_model.reset(base_bw)
+            self._link_bw_initialized = True
+        else:
+            # Subsequent episodes: update topology BW, preserve accumulated chain state
+            self._link_bw_model.set_base_bw(base_bw)
+        self._link_bw_model.advance()  # advance once per episode (stable within episode)
+        eff_bw = self._link_bw_model.get_bandwidth_matrix()
+        self.link_profiles["bandwidth"] = eff_bw.tolist()
+
+        # Base adjacency: original physical edges (BW > 0 in injected profile).
+        # Fixed for this episode — MMPP degrades BW but does not sever links.
+        self._base_adjacency = (base_bw > 0.0).astype(np.float32)
+        np.fill_diagonal(self._base_adjacency, 1.0)
+
+        # Reset episode counter and previous action
+        self._step_count = 0
+        self._prev_action = np.zeros(
+            len(self.spec_action.multi_discrete_nvec), dtype=np.float32
+        )
 
         # ── (Re-)build NetworkX graph for path/hub-candidate features ──
         self._graph = self._build_nx_graph()
@@ -215,6 +279,7 @@ class SplitEnv(gym.Env):
             graph=self._graph,
             src_node=self._src_node,
             dst_node=self._dst_node,
+            prev_action=self._prev_action,
         )
 
         return self._current_obs, {}
@@ -223,9 +288,11 @@ class SplitEnv(gym.Env):
         self, action: np.ndarray
     ) -> Tuple[np.ndarray, float, bool, bool, Dict]:
         """
-        Execute the split-placement action and return reward.
+        Execute the split-placement action, compute reward, and return the
+        next observation.  Network dynamics are stable within an episode
+        (advances happen in reset()) so the critic can learn the full return.
 
-        This is a **one-step episode** – always returns ``terminated=True``.
+        Returns ``terminated=True`` after EPISODE_LENGTH steps.
         """
         action = np.asarray(action, dtype=np.int64)
 
@@ -235,7 +302,7 @@ class SplitEnv(gym.Env):
         from dataclasses import replace as _dc_replace
         decode_spec = _dc_replace(self.spec_action, num_nodes=self.num_nodes)
         decoded = decode_action(action, decode_spec,
-                                adjacency=self._adjacency)
+                                adjacency=self._base_adjacency)
 
         # Use the Jetson-Nano-calibrated LUT (same model as DiSNet/MODNN baselines)
         from run_rl_live import measure_rl_plan_latency_ms
@@ -247,15 +314,17 @@ class SplitEnv(gym.Env):
         )
         base_reward = compute_reward(latency, self.alpha)
 
-        # Shaped reward: penalise disconnected hub-worker assignments
+        # Shaped reward: penalise disconnected hub-worker assignments.
+        # Uses _base_adjacency (physical topology) so MMPP channel degradation
+        # never triggers the penalty — the agent learns from latency alone.
         conn_penalty = 0.0
-        if self._adjacency is not None:
+        if self._base_adjacency is not None:
             conn_penalty = compute_connectivity_penalty(
                 decoded["group_sizes"],
                 decoded["chunks"],
                 decoded["hub_node"],
                 decoded["assignment"],
-                self._adjacency,
+                self._base_adjacency,
             )
 
         reward = base_reward - self.connectivity_penalty_beta * conn_penalty
@@ -323,11 +392,29 @@ class SplitEnv(gym.Env):
         reward += node_util_bonus
 
         # vsplit_bonus removed — topology-aware memory penalty now guides G directly.
-        # The dynamic threshold (NUM_LAYERS / ceil(sqrt(num_nodes))) penalises G
-        # below the topology-appropriate level, letting latency decide within the
-        # penalty-free range.
         num_active_groups = sum(1 for gs in decoded["group_sizes"] if gs > 0)
         vsplit_bonus = 0.0
+
+        # Routing quality bonus: for each consecutive active-group pair, check
+        # whether the representative nodes are connected by a GOOD-state G-E link.
+        # Since G-E state is fixed for the full episode, this bonus is constant
+        # across all steps → the critic can predict it perfectly and the agent
+        # gets a dense, learnable signal to prefer GOOD-link routes.
+        link_states = self._link_bw_model.get_link_states()  # (N,N): 0=GOOD, 1=BAD
+        good_tx = 0
+        total_tx = 0
+        active_gs = [g for g in range(len(decoded["group_sizes"])) if decoded["group_sizes"][g] > 0]
+        for idx in range(len(active_gs) - 1):
+            g_a, g_b = active_gs[idx], active_gs[idx + 1]
+            asgn = decoded["assignment"]
+            node_a = asgn[g_a][0] if g_a < len(asgn) and asgn[g_a] else None
+            node_b = asgn[g_b][0] if g_b < len(asgn) and asgn[g_b] else None
+            if node_a is not None and node_b is not None and node_a != node_b:
+                total_tx += 1
+                if link_states[node_a, node_b] == 0:  # 0 = GOOD
+                    good_tx += 1
+        routing_quality_bonus = ROUTING_QUALITY_BONUS * (good_tx / total_tx) if total_tx > 0 else 0.0
+        reward += routing_quality_bonus
 
         info = {
             "latency_ms": latency,
@@ -338,6 +425,7 @@ class SplitEnv(gym.Env):
             "memory_penalty": memory_penalty,
             "node_util_bonus": node_util_bonus,
             "vsplit_bonus": vsplit_bonus,
+            "routing_quality_bonus": routing_quality_bonus,
             "num_active_groups": num_active_groups,
             "hub_node": decoded["hub_node"],
             "num_distinct_nodes": num_distinct,
@@ -351,13 +439,76 @@ class SplitEnv(gym.Env):
             "dst_node": self._dst_node,
             "path_nodes": self._path_nodes,
             "hub_scores_norm": self._hub_scores_norm,
+            # MMPP background load diagnostics
+            "mean_node_load": float(np.mean([n["current_load"] for n in self.node_profiles])),
+            "frac_high_load": float(np.mean([1.0 if n["current_load"] > 0.5 else 0.0 for n in self.node_profiles])),
         }
 
-        # One-step episode → terminated
-        terminated = True
+        # ── Store normalised action as prev_action for next obs ──
+        nvec = np.array(self.spec_action.multi_discrete_nvec, dtype=np.float32)
+        self._prev_action = action.astype(np.float32) / np.maximum(nvec - 1.0, 1.0)
+
+        # Network dynamics (MMPP compute load + G-E link BW) advance once per
+        # episode at reset(), not per step.  Node and link profiles are stable
+        # within an episode; only prev_action changes between steps.
+
+        # Encode next observation
+        self._current_obs = encode_state(
+            self.node_profiles,
+            self.link_profiles,
+            self.layer_profiles,
+            max_groups=self.max_groups,
+            network_id=self._network_id,
+            graph=self._graph,
+            src_node=self._src_node,
+            dst_node=self._dst_node,
+            prev_action=self._prev_action,
+        )
+
+        # Advance step counter and check episode termination
+        self._step_count += 1
+        terminated = self._step_count >= EPISODE_LENGTH
         truncated = False
 
         return self._current_obs, float(reward), terminated, truncated, info
+
+    def advance_dynamics(self) -> np.ndarray:
+        """Advance both MMPP and G-E chains by one step and return updated obs.
+
+        Use in evaluation to drive per-step channel dynamics on a fixed topology.
+        Does not reset src/dst, step counter, or topology — only channel state changes.
+        In training, dynamics advance at reset() not here.
+        """
+        if self._use_bg_load:
+            self._load_model.advance()
+            self.node_profiles = self._sample_node_profiles()
+
+        self._link_bw_model.advance()
+        eff_bw = self._link_bw_model.get_bandwidth_matrix()
+        self.link_profiles["bandwidth"] = eff_bw.tolist()
+
+        bw = np.array(self.link_profiles["bandwidth"])
+        self._adjacency = (bw > BW_CONNECTED_THRESHOLD).astype(np.float32)
+        np.fill_diagonal(self._adjacency, 1.0)
+
+        self._graph = self._build_nx_graph()
+        self._path_nodes, self._hub_scores_norm = get_path_hub_info(
+            self.node_profiles, self.link_profiles,
+            graph=self._graph, src_node=self._src_node, dst_node=self._dst_node,
+        )
+
+        self._current_obs = encode_state(
+            self.node_profiles,
+            self.link_profiles,
+            self.layer_profiles,
+            max_groups=self.max_groups,
+            network_id=self._network_id,
+            graph=self._graph,
+            src_node=self._src_node,
+            dst_node=self._dst_node,
+            prev_action=self._prev_action,
+        )
+        return self._current_obs.copy()
 
     # ─────────────────────────────────────────
     # Internal helpers
@@ -372,9 +523,14 @@ class SplitEnv(gym.Env):
             )
         import copy
         nodes = copy.deepcopy(self._inject_node_profiles)
-        # Randomise load for diversity
-        for n in nodes:
-            n["current_load"] = float(self._np_random.uniform(0.0, 0.5))
+        if self._use_bg_load:
+            # Set load from MMPP model (already advanced in reset() before this call)
+            for i, n in enumerate(nodes):
+                n["current_load"] = self._load_model.get_utilization(i)
+        else:
+            # No background load: current_load=0.0 → _bg_slowdown()=1.0 (no slowdown)
+            for n in nodes:
+                n["current_load"] = 0.0
         return nodes
 
     def _synthetic_layer_profiles(self):

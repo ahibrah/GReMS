@@ -43,11 +43,15 @@ CKPT_DIR="variable_networks_gnn_G1"
 BEST_REL="${CKPT_DIR}/${RUN_TAG}_best.pt"
 FINAL_REL="${CKPT_DIR}/${RUN_TAG}_final.pt"
 LATEST_CKPT="checkpoints/${CKPT_DIR}/ppo_latest.pt"
+BEST_CKPT="checkpoints/${CKPT_DIR}/varnet-gnn-G1-20260405-1613_best.pt"
 
 echo "Run tag: ${RUN_TAG}"
 if [ -f "${LATEST_CKPT}" ]; then
     echo "Resume checkpoint found: ${LATEST_CKPT}"
     RESUME_FLAG="--resume ${LATEST_CKPT}"
+elif [ -f "${BEST_CKPT}" ]; then
+    echo "Resuming from best.pt (ppo_latest.pt absent): ${BEST_CKPT}"
+    RESUME_FLAG="--resume ${BEST_CKPT} --resume-step 18273280"
 else
     echo "No resume checkpoint — starting from scratch."
     RESUME_FLAG=""
@@ -72,6 +76,7 @@ python3 train.py \
     --clip-eps 0.2 \
     --best-model-path "${BEST_REL}" \
     --final-model-path "${FINAL_REL}" \
+    --no-bg-load \
     --wandb-project rl-gnn \
     --wandb-run-name "${RUN_TAG}" \
     ${RESUME_FLAG}
@@ -86,6 +91,7 @@ python3 evaluate.py \
     --episodes 100 \
     --device cuda \
     --offline \
+    --no-bg-load \
     --plot-dir plots/variable_networks_gnn_G1 \
     --save-json results/G1_ba.json
 
@@ -102,6 +108,7 @@ for TOPO in ws rgg er; do
         --episodes 100 \
         --device cuda \
         --offline \
+        --no-bg-load \
         --plot-dir "plots/variable_networks_gnn_G1_${TOPO}" \
         --save-json "results/G1_${TOPO}.json"
 done
@@ -118,6 +125,7 @@ python3 evaluate.py \
     --episodes 100 \
     --device cuda \
     --offline \
+    --no-bg-load \
     --plot-dir "plots/connectivity_gnn_G1_ba_m2" \
     --save-json "results/G1_connectivity_ba_m2.json"
 
@@ -139,6 +147,7 @@ for M in 1 3 4; do
         --episodes 100 \
         --device cuda \
         --offline \
+        --no-bg-load \
         --plot-dir "plots/connectivity_gnn_G1_ba_m${M}" \
         --save-json "results/G1_connectivity_ba_m${M}.json"
 done

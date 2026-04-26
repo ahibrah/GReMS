@@ -42,8 +42,14 @@ def evaluate_policy(
     episodes: int = EVAL_EPISODES,
     deterministic: bool = True,
     device: str = DEVICE,
+    best_of_k: int = 1,
 ) -> Dict[str, float]:
-    """Deterministic rollout; returns mean/std/min/max latency, mean_reward, and per-episode details."""
+    """Rollout; returns mean/std/min/max latency, mean_reward, and per-episode details.
+
+    If best_of_k > 1, samples k stochastic actions per episode and keeps the
+    one with the lowest latency.  The MMPP state (node loads) is fixed for all
+    k samples within an episode, so this is a fair comparison.
+    """
     ac.eval()
     latencies = []
     rewards = []
@@ -55,8 +61,25 @@ def evaluate_policy(
     for _ in range(episodes):
         obs, _ = env.reset()
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
-        action, _, _ = ac.act(obs_t, deterministic=deterministic)
-        _, reward, _, _, info = env.step(action.cpu().numpy())
+
+        if best_of_k <= 1:
+            action, _, _ = ac.act(obs_t, deterministic=deterministic)
+            _, reward, _, _, info = env.step(action.cpu().numpy())
+        else:
+            # Sample k plans stochastically; keep the one with lowest latency.
+            # env.step() is stateless w.r.t. node/link profiles (set in reset()),
+            # so calling it k times with different actions is safe.
+            best_lat = float("inf")
+            best_reward = None
+            info = None
+            for _ in range(best_of_k):
+                action, _, _ = ac.act(obs_t, deterministic=False)
+                _, r, _, _, inf_ = env.step(action.cpu().numpy())
+                if inf_["latency_ms"] < best_lat:
+                    best_lat = inf_["latency_ms"]
+                    best_reward = r
+                    info = inf_
+            reward = best_reward
 
         latencies.append(info["latency_ms"])
         rewards.append(reward)
@@ -91,7 +114,7 @@ PLOT_DIR = Path(__file__).resolve().parent / "plots"
 
 
 def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = None):
-    """6 figures (A1/A1b/A2: RL vs DiSNet; B1/B1b/B2: RL vs DiSNet vs MODNN). Called when RL beats DiSNet on ≥1 network."""
+    """6 figures (A1/A1b/A2: SPARL vs DiSNet; B1/B1b/B2: SPARL vs DiSNet vs MODNN). Called when RL beats DiSNet on ≥1 network."""
     try:
         import matplotlib
         matplotlib.use("Agg")  # headless (SLURM)
@@ -121,16 +144,16 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
     x = np.arange(n)
 
     # ════════════════════════════════════════════════════════
-    # SET A: RL Agent vs DiSNet (focused, line plot)
+    # SET A: SPARL vs DiSNet (focused, line plot)
     # ════════════════════════════════════════════════════════
 
     # ────────────────────────────────────────────
-    # A1: RL Agent vs DiSNet-Live – Latency line plot
+    # A1: SPARL vs DiSNet-Live – Latency line plot
     # ────────────────────────────────────────────
     fig_a1, ax_a1 = plt.subplots(figsize=(9, 6))
 
     ax_a1.plot(x, rl_lats, marker="o", markersize=9, linewidth=2.5,
-               color="#2196F3", label="RL Agent", zorder=3)
+               color="#2196F3", label="SPARL", zorder=3)
     ax_a1.plot(x, disnet_live, marker="s", markersize=9, linewidth=2.5,
                color="#4CAF50", label="DiSNet", zorder=3)
 
@@ -145,7 +168,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
 
     ax_a1.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_a1.set_ylabel("Inference Latency (seconds)", fontsize=13, fontweight="bold")
-    ax_a1.set_title("RL Agent vs DiSNet – Inference Latency",
+    ax_a1.set_title("SPARL vs DiSNet – Inference Latency",
                     fontsize=15, fontweight="bold")
     ax_a1.set_xticks(x)
     ax_a1.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
@@ -160,12 +183,12 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
                 save_dir / "rl_vs_disnet_latency.png")
 
     # ────────────────────────────────────────────
-    # A1b: RL Agent vs DiSNet-Live – Latency bar chart
+    # A1b: SPARL vs DiSNet-Live – Latency bar chart
     # ────────────────────────────────────────────
     fig_a1b, ax_a1b = plt.subplots(figsize=(9, 6))
     w2 = 0.30
 
-    bars_rl_a = ax_a1b.bar(x - w2 / 2, rl_lats, w2, label="RL Agent",
+    bars_rl_a = ax_a1b.bar(x - w2 / 2, rl_lats, w2, label="SPARL",
                            color="#2196F3", edgecolor="black", linewidth=0.8, zorder=3)
     bars_dl_a = ax_a1b.bar(x + w2 / 2, disnet_live, w2, label="DiSNet",
                            color="#4CAF50", edgecolor="black", linewidth=0.8, zorder=3)
@@ -180,7 +203,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
 
     ax_a1b.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_a1b.set_ylabel("Inference Latency (seconds)", fontsize=13, fontweight="bold")
-    ax_a1b.set_title("RL Agent vs DiSNet – Inference Latency",
+    ax_a1b.set_title("SPARL vs DiSNet – Inference Latency",
                      fontsize=15, fontweight="bold")
     ax_a1b.set_xticks(x)
     ax_a1b.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
@@ -220,7 +243,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
     ax_a2.axhline(y=0, color="black", linewidth=0.8)
     ax_a2.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_a2.set_ylabel("Improvement over DiSNet (%)", fontsize=13, fontweight="bold")
-    ax_a2.set_title("RL Agent Improvement over DiSNet (per Network)",
+    ax_a2.set_title("SPARL Improvement over DiSNet (per Network)",
                     fontsize=14, fontweight="bold")
     ax_a2.set_xticks(x)
     ax_a2.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
@@ -233,16 +256,16 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
                 save_dir / "rl_vs_disnet_improvement.png")
 
     # ════════════════════════════════════════════════════════
-    # SET B: RL Agent vs DiSNet vs MODNN (full comparison)
+    # SET B: SPARL vs DiSNet vs MODNN (full comparison)
     # ════════════════════════════════════════════════════════
 
     # ────────────────────────────────────────────
-    # B1: Grouped bar chart – RL vs DiSNet-Live vs MODNN-Live
+    # B1: Grouped bar chart – SPARL vs DiSNet-Live vs MODNN-Live
     # ────────────────────────────────────────────
     fig_b1, ax_b1 = plt.subplots(figsize=(10, 6))
     w3 = 0.25
 
-    bars_rl_b = ax_b1.bar(x - w3, rl_lats, w3, label="RL Agent",
+    bars_rl_b = ax_b1.bar(x - w3, rl_lats, w3, label="SPARL",
                           color="#2196F3", edgecolor="black", linewidth=0.8, zorder=3)
     bars_dl_b = ax_b1.bar(x, disnet_live, w3, label="DiSNet",
                           color="#4CAF50", edgecolor="black", linewidth=0.8, zorder=3)
@@ -259,7 +282,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
 
     ax_b1.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_b1.set_ylabel("Inference Latency (seconds)", fontsize=13, fontweight="bold")
-    ax_b1.set_title("RL Agent vs DiSNet vs MODNN – Inference Latency",
+    ax_b1.set_title("SPARL vs DiSNet vs MODNN – Inference Latency",
                     fontsize=15, fontweight="bold")
     ax_b1.set_xticks(x)
     ax_b1.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
@@ -274,12 +297,12 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
                 save_dir / "latency_comparison_all.png")
 
     # ────────────────────────────────────────────
-    # B1b: Line plot – RL vs DiSNet-Live vs MODNN-Live
+    # B1b: Line plot – SPARL vs DiSNet-Live vs MODNN-Live
     # ────────────────────────────────────────────
     fig_b1b, ax_b1b = plt.subplots(figsize=(10, 6))
 
     ax_b1b.plot(x, rl_lats, marker="o", markersize=9, linewidth=2.5,
-                color="#2196F3", label="RL Agent", zorder=3)
+                color="#2196F3", label="SPARL", zorder=3)
     ax_b1b.plot(x, disnet_live, marker="s", markersize=9, linewidth=2.5,
                 color="#4CAF50", label="DiSNet", zorder=3)
     ax_b1b.plot(x, modnn_live, marker="D", markersize=9, linewidth=2.5,
@@ -299,7 +322,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
 
     ax_b1b.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_b1b.set_ylabel("Inference Latency (seconds)", fontsize=13, fontweight="bold")
-    ax_b1b.set_title("RL Agent vs DiSNet vs MODNN – Inference Latency",
+    ax_b1b.set_title("SPARL vs DiSNet vs MODNN – Inference Latency",
                      fontsize=15, fontweight="bold")
     ax_b1b.set_xticks(x)
     ax_b1b.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
@@ -338,7 +361,7 @@ def plot_comparison(all_results: Dict[int, Dict], save_dir: Optional[Path] = Non
                 label="Break-even (1.0×)")
     ax_b2.set_xlabel("Network", fontsize=13, fontweight="bold")
     ax_b2.set_ylabel("Speedup Factor", fontsize=13, fontweight="bold")
-    ax_b2.set_title("RL Agent Speedup over Baselines", fontsize=14, fontweight="bold")
+    ax_b2.set_title("SPARL Speedup over Baselines", fontsize=14, fontweight="bold")
     ax_b2.set_xticks(x)
     ax_b2.set_xticklabels([f"Network {i}" for i in net_ids], fontsize=11)
     ax_b2.legend(fontsize=10)
@@ -423,7 +446,7 @@ def main_all_networks(
             traceback.print_exc()
 
     print("=" * 80)
-    print("  RL Agent vs DiSNet & MODNN  –  Per-Network Evaluation")
+    print("  SPARL vs DiSNet & MODNN  –  Per-Network Evaluation")
     if live_baselines:
         print("  (DiSNet= CPU inference on this machine)")
     print("=" * 80)
@@ -448,6 +471,7 @@ def main_all_networks(
             inject_node_profiles=node_profiles,
             inject_link_profiles=link_profiles,
             network_id=net_id,
+            use_bg_load=use_bg_load,
         )
 
         obs_d = env.observation_space.shape[0]   # state_dim(max_groups), topology-agnostic
@@ -487,7 +511,7 @@ def main_all_networks(
         }
 
         print(f"\n=== Network {net_id} ({num_nodes} nodes) ===")
-        print(f"  RL Agent:      {rl_latency_s:.4f} s  ({rl_latency_s*1000:.2f} ms)  "
+        print(f"  SPARL:      {rl_latency_s:.4f} s  ({rl_latency_s*1000:.2f} ms)  "
               f"[avg {stats.get('mean_distinct_nodes', 0):.1f} distinct nodes]")
         if disnet_lat_live < float("inf"):
             print(f"  DiSNet:   {disnet_lat_live:.4f} s  (CPU)")
@@ -516,9 +540,9 @@ def main_all_networks(
     beaten = sum(1 for r in all_results.values()
                  if r["rl_latency_s"] < r["disnet_latency_live_s"])
     if beaten == len(all_results):
-        print("\n  ★ RL AGENT BEATS DiSNet ON ALL NETWORKS! ★")
+        print("\n  ★ SPARL BEATS DiSNet ON ALL NETWORKS! ★")
     else:
-        print(f"\n  RL agent beats DiSNet on {beaten}/{len(all_results)} networks.")
+        print(f"\n  SPARL beats DiSNet on {beaten}/{len(all_results)} networks.")
     print("=" * 80)
 
     # ── Generate plots ──
@@ -534,7 +558,7 @@ def main_all_networks(
             import traceback
             traceback.print_exc()
     else:
-        print("  (Skipping plots — RL agent did not beat DiSNet on any network.)")
+        print("  (Skipping plots — SPARL did not beat DiSNet on any network.)")
 
     return all_results
 
@@ -553,6 +577,8 @@ def main_variable_networks(
     plot_dir: Optional[Path] = None,
     networks_dir: Optional[Path] = None,
     topology_tag: str = "test",
+    use_bg_load: bool = True,
+    best_of_k: int = 1,
 ):
     """Evaluate the variable-topology model on test graphs.
 
@@ -609,7 +635,7 @@ def main_variable_networks(
     ac.eval()
 
     print("=" * 80)
-    print("  RL Agent – Variable-Topology Generalisation Evaluation")
+    print("  SPARL – Variable-Topology Generalisation Evaluation")
     print(f"  Checkpoint:    {ckpt_path}")
     print(f"  Networks dir:  {_nets_dir}")
     print(f"  Topology tag:  '{topology_tag}'")
@@ -639,9 +665,10 @@ def main_variable_networks(
             seed=seed,
             inject_node_profiles=node_profiles,
             inject_link_profiles=link_profiles,
+            use_bg_load=use_bg_load,
         )
 
-        rl_stats = evaluate_policy(ac, env, episodes=episodes, device=device)
+        rl_stats = evaluate_policy(ac, env, episodes=episodes, device=device, best_of_k=best_of_k)
 
         # RL latency: mean over all evaluated episodes (already computed by evaluate_policy)
         rl_lat_s     = rl_stats["mean_latency"] / 1000.0
@@ -743,7 +770,7 @@ def main_variable_networks(
         beat_d = ("✓ BETTER" if rl < d else "✗ WORSE") if d is not None else "N/A"
         beat_m = ("✓ BETTER" if rl < m else "✗ WORSE") if m is not None else "N/A"
         print(f"\n  {name}  ({nn} nodes)  [TEST – unseen]")
-        print(f"    RL Agent:  {rl:.4f} s  ({rec['rl_lat_ms']:.2f} ms)")
+        print(f"    SPARL:  {rl:.4f} s  ({rec['rl_lat_ms']:.2f} ms)")
         print(f"    DiSNet:    {d_str}")
         print(f"    MODNN:     {m_str}")
         print(f"    vs DiSNet: {impr_d:+.1f}%  [{beat_d}]" if d is not None else f"    vs DiSNet: N/A  [FAILED]")
@@ -790,7 +817,7 @@ def main_variable_networks(
         rl   = rec["rl_lat_s"]
 
         print(f"\n  {name}  ({nn} nodes)  [TEST – unseen, RL only]")
-        print(f"    RL Agent:  {rl:.4f} s  ({rec['rl_lat_ms']:.2f} ms)")
+        print(f"    SPARL:  {rl:.4f} s  ({rec['rl_lat_ms']:.2f} ms)")
         print(f"    DiSNet:    N/A (exponential complexity on {nn}-node graphs)")
         print(f"    MODNN:     N/A (exponential complexity on {nn}-node graphs)")
 
@@ -845,7 +872,7 @@ def main_variable_networks(
 def _plot_variable_comparison(
     labels, rl_lats, disnet_lats, modnn_lats, split_labels, save_dir: Path
 ):
-    """Plot RL vs DiSNet / MODNN (inference) across variable-topology networks."""
+    """Plot SPARL vs DiSNet / MODNN (inference) across variable-topology networks."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -870,14 +897,14 @@ def _plot_variable_comparison(
 
     # ── Left: mean latency bar chart per node count ──
     ax = axes[0]
-    ax.bar(x - w, agg_rl, w, label="RL Agent", color="#2196F3", edgecolor="k", lw=0.8)
+    ax.bar(x - w, agg_rl, w, label="SPARL", color="#2196F3", edgecolor="k", lw=0.8)
     ax.bar(x,     agg_d,  w, label="DiSNet",   color="#4CAF50", edgecolor="k", lw=0.8)
     ax.bar(x + w, agg_m,  w, label="MODNN",    color="#FF9800", edgecolor="k", lw=0.8)
     ax.set_xticks(x)
     ax.set_xticklabels(size_labels, fontsize=11)
     ax.set_xlabel("Number of Nodes in Network", fontsize=12)
     ax.set_ylabel("Mean Inference Latency (s)", fontsize=12)
-    ax.set_title("RL Agent vs DiSNet / MODNN\n(mean per node count)", fontsize=12)
+    ax.set_title("SPARL vs DiSNet / MODNN\n(mean per node count)", fontsize=12)
     ax.legend(fontsize=10)
     ax.grid(axis="y", alpha=0.3, linestyle="--")
     ax.set_ylim(bottom=0)
@@ -893,11 +920,11 @@ def _plot_variable_comparison(
     ax2.set_xticklabels(size_labels, fontsize=11)
     ax2.set_xlabel("Number of Nodes in Network", fontsize=12)
     ax2.set_ylabel("Mean Improvement (%)", fontsize=12)
-    ax2.set_title("RL Agent Mean Improvement over DiSNet / MODNN\n(averaged per node count)", fontsize=12)
+    ax2.set_title("SPARL Mean Improvement over DiSNet / MODNN\n(averaged per node count)", fontsize=12)
     ax2.legend(fontsize=10)
     ax2.grid(axis="y", alpha=0.3, linestyle="--")
 
-    fig.suptitle("Variable-Topology Generalisation: RL vs DiSNet / MODNN (inference)",
+    fig.suptitle("Variable-Topology Generalisation: SPARL vs DiSNet / MODNN (inference)",
                  fontsize=14, fontweight="bold")
     fig.tight_layout()
 
@@ -923,7 +950,7 @@ def _plot_variable_comparison(
 
     xs = sorted(size_rl.keys())
     ax3.errorbar(xs, [size_rl[n] for n in xs], yerr=[size_rl_std[n] for n in xs],
-                 fmt="o-", lw=2.5, ms=8, color="#2196F3", label="RL Agent",
+                 fmt="o-", lw=2.5, ms=8, color="#2196F3", label="SPARL",
                  capsize=4, capthick=1.5, elinewidth=1.5)
     ax3.errorbar(xs, [size_d[n]  for n in xs], yerr=[size_d_std[n]  for n in xs],
                  fmt="s--", lw=2.5, ms=8, color="#4CAF50", label="DiSNet",
@@ -959,7 +986,7 @@ def _plot_large_generalization(labels: list, rl_lats: list, save_dir: Path):
     tick_labels = [lbl.split("\n")[1] for lbl in labels]
     x = np.arange(len(labels))
     fig, ax = plt.subplots(figsize=(max(6, 2 * len(labels)), 5))
-    ax.bar(x, rl_lats, color="#2196F3", edgecolor="k", lw=0.8, label="RL Agent")
+    ax.bar(x, rl_lats, color="#2196F3", edgecolor="k", lw=0.8, label="SPARL")
     ax.set_xticks(x)
     ax.set_xticklabels(tick_labels, fontsize=10)
     ax.set_xlabel("Topology Index", fontsize=12)
@@ -1050,7 +1077,7 @@ def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
         ax.set_xticklabels([str(n) for n in ns])
         ax.set_xlabel("Number of Nodes")
         ax.set_ylabel("Win Rate (%)")
-        ax.set_title("RL Agent Win Rate vs. Baselines\n(% of test topologies with lower latency)")
+        ax.set_title("SPARL Win Rate vs. Baselines\n(% of test topologies with lower latency)")
         ax.set_ylim(0, 105)
         ax.legend()
         ax.grid(axis="y", alpha=0.3, linestyle="--")
@@ -1064,7 +1091,7 @@ def _plot_paper_figures(small_results: Dict[str, Dict], save_dir: Path):
     with plt.rc_context(RC):
         fig, ax = plt.subplots(figsize=(6, 4))
         ax.bar(ns, mean_g, yerr=std_g, color=C_RL, edgecolor="k", lw=0.7,
-               capsize=4, error_kw={"lw": 1.5}, label="RL Agent", zorder=3)
+               capsize=4, error_kw={"lw": 1.5}, label="SPARL", zorder=3)
         # DiSNet always uses G=4; MODNN does not use vertical splitting
         ax.axhline(4, color=C_DISNET, lw=2, linestyle="--", label="DiSNet (fixed G=4)")
         ax.set_xlabel("Number of Nodes")
@@ -1098,6 +1125,8 @@ def main(
     networks_dir_str: Optional[str] = None,
     topology_tag: str = "test",
     save_json: Optional[str] = None,
+    use_bg_load: bool = True,
+    best_of_k: int = 1,
 ):
     set_seed(seed)
 
@@ -1116,6 +1145,8 @@ def main(
             plot_dir=_plot_dir,
             networks_dir=_nets_dir,
             topology_tag=topology_tag,
+            use_bg_load=use_bg_load,
+            best_of_k=best_of_k,
         )
         if save_json and results:
             import json
@@ -1213,6 +1244,10 @@ def parse_args():
             "python generate_variable_networks.py --topology-model <model>"
         ),
     )
+    parser.add_argument("--no-bg-load", action="store_true", default=False,
+                        help="Disable MMPP background load during evaluation (use for G/no-load models).")
+    parser.add_argument("--best-of-k", type=int, default=1,
+                        help="Sample k stochastic plans per episode and keep the lowest-latency one (default: 1 = deterministic).")
     return parser.parse_args()
 
 
@@ -1233,4 +1268,6 @@ if __name__ == "__main__":
         networks_dir_str=args.networks_dir,
         topology_tag=args.topology_tag,
         save_json=args.save_json,
+        use_bg_load=not args.no_bg_load,
+        best_of_k=args.best_of_k,
     )

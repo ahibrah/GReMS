@@ -3,7 +3,7 @@ gnn_model.py – Graph Neural Network PPO Actor-Critic for variable-topology net
 
 Architecture
 ------------
-The flat 553-dim observation is parsed back into graph-structured inputs:
+The flat 732-dim observation is parsed back into graph-structured inputs:
 
   Physical Network GNN (GraphSAGE):
     • Node features  : [compute_capacity, current_load, degree_norm,
@@ -63,7 +63,7 @@ from config import MAX_NODES, MAX_GROUPS
 from state_encoder import (
     NODE_STAT_DIM, LINK_STAT_DIM, TOPO_META_DIM, MODEL_DIM,
     TOPO_STRUCT_DIM, PER_NODE_DIM, ADJ_DIM, PATH_HUB_DIM,
-    LAYER_SPLIT_COST_DIM, BOTTLENECK_BW_DIM,
+    LAYER_SPLIT_COST_DIM, BOTTLENECK_BW_DIM, PREV_ACTION_DIM,
 )
 
 
@@ -72,21 +72,22 @@ from state_encoder import (
 # ─────────────────────────────────────────────────────────────────────────────
 
 _OFF_NODE_STATS  = 0 #offset of node_stats is at 0
-_OFF_LINK_STATS  = _OFF_NODE_STATS   + NODE_STAT_DIM          # 12
-_OFF_TOPO_META   = _OFF_LINK_STATS   + LINK_STAT_DIM          # 20
-_OFF_MODEL_FEATS = _OFF_TOPO_META    + TOPO_META_DIM          # 25
-_OFF_TOPO_STRUCT = _OFF_MODEL_FEATS  + MODEL_DIM              # 37
-_OFF_PER_NODE    = _OFF_TOPO_STRUCT  + TOPO_STRUCT_DIM        # 52
-_OFF_ADJ         = _OFF_PER_NODE     + PER_NODE_DIM           # 112
-_OFF_PATH_HUB    = _OFF_ADJ          + ADJ_DIM                # 302
-_OFF_SPLIT_COST  = _OFF_PATH_HUB     + PATH_HUB_DIM           # 342
-_OFF_BOTTLENECK  = _OFF_SPLIT_COST   + LAYER_SPLIT_COST_DIM   # 363
-# Total: 363 + 190 = 553 ✓
+_OFF_LINK_STATS  = _OFF_NODE_STATS   + NODE_STAT_DIM          # 16
+_OFF_TOPO_META   = _OFF_LINK_STATS   + LINK_STAT_DIM          # 24
+_OFF_MODEL_FEATS = _OFF_TOPO_META    + TOPO_META_DIM          # 29
+_OFF_TOPO_STRUCT = _OFF_MODEL_FEATS  + MODEL_DIM              # 41
+_OFF_PER_NODE    = _OFF_TOPO_STRUCT  + TOPO_STRUCT_DIM        # 56
+_OFF_ADJ         = _OFF_PER_NODE     + PER_NODE_DIM           # 136
+_OFF_PATH_HUB    = _OFF_ADJ          + ADJ_DIM                # 326
+_OFF_SPLIT_COST  = _OFF_PATH_HUB     + PATH_HUB_DIM           # 366
+_OFF_BOTTLENECK  = _OFF_SPLIT_COST   + LAYER_SPLIT_COST_DIM   # 408
+_OFF_PREV_ACTION = _OFF_BOTTLENECK   + BOTTLENECK_BW_DIM      # 598
+# Total: 598 + 134 = 732 ✓
 
 # Dimension constants used in the model
-_GLOBAL_DIM    = NODE_STAT_DIM + LINK_STAT_DIM + TOPO_META_DIM + TOPO_STRUCT_DIM  # 40
-_NODE_FEAT_DIM = 5   # comp_norm, load, degree_norm, path_flag, hub_score
-_MODEL_FLAT_DIM = MODEL_DIM + LAYER_SPLIT_COST_DIM  # 12 + 21 = 33
+_GLOBAL_DIM    = NODE_STAT_DIM + LINK_STAT_DIM + TOPO_META_DIM + TOPO_STRUCT_DIM  # 44
+_NODE_FEAT_DIM = 6   # comp_norm, load, eff_cap, degree_norm, path_flag, hub_score
+_MODEL_FLAT_DIM = MODEL_DIM + LAYER_SPLIT_COST_DIM  # 12 + 42 = 54
 
 # Upper-triangle indices — computed once, moved to device on first use
 _TRIU_ROWS, _TRIU_COLS = torch.triu_indices(MAX_NODES, MAX_NODES, offset=1)
@@ -128,15 +129,16 @@ def _parse_obs(obs: torch.Tensor) -> dict:
     global_feats = torch.cat([node_stats, link_stats, topo_meta, topo_struct], dim=-1)
 
     # ── Per-node features (Blocks 6 + 8) ──
-    per_node_flat = obs[:, _OFF_PER_NODE  : _OFF_ADJ]          # (B, 60)
+    per_node_flat = obs[:, _OFF_PER_NODE  : _OFF_ADJ]          # (B, 80)
     path_hub_flat = obs[:, _OFF_PATH_HUB  : _OFF_SPLIT_COST]   # (B, 40)
-    per_node = per_node_flat.view(B, MAX_NODES, 3)             # (B, N, 3)
+    per_node = per_node_flat.view(B, MAX_NODES, 4)             # (B, N, 4)
     path_hub = path_hub_flat.view(B, MAX_NODES, 2)             # (B, N, 2)
-    node_feats = torch.cat([per_node, path_hub], dim=-1)       # (B, N, 5)
+    node_feats = torch.cat([per_node, path_hub], dim=-1)       # (B, N, 6)
 
     # ── Adjacency matrices (reconstruct symmetric from upper triangle) ──
-    adj_flat = obs[:, _OFF_ADJ       : _OFF_PATH_HUB]          # (B, 190)
-    bw_flat  = obs[:, _OFF_BOTTLENECK:                ]         # (B, 190)
+    adj_flat = obs[:, _OFF_ADJ        : _OFF_PATH_HUB  ]        # (B, 190)
+    bw_flat  = obs[:, _OFF_BOTTLENECK : _OFF_PREV_ACTION]       # (B, 190)
+    prev_act = obs[:, _OFF_PREV_ACTION:                ]        # (B, 134)
 
     adj    = torch.zeros(B, MAX_NODES, MAX_NODES, device=dev)
     bw_adj = torch.zeros(B, MAX_NODES, MAX_NODES, device=dev)
@@ -147,8 +149,8 @@ def _parse_obs(obs: torch.Tensor) -> dict:
 
     # ── Model / split features ──
     model_feats_flat = obs[:, _OFF_MODEL_FEATS : _OFF_TOPO_STRUCT]  # (B, 12)
-    split_costs      = obs[:, _OFF_SPLIT_COST  : _OFF_BOTTLENECK]   # (B, 21)
-    model_flat = torch.cat([model_feats_flat, split_costs], dim=-1) # (B, 33)
+    split_costs      = obs[:, _OFF_SPLIT_COST  : _OFF_BOTTLENECK]   # (B, 42)
+    model_flat = torch.cat([model_feats_flat, split_costs], dim=-1) # (B, 54)
 
     # ── Node mask: topo_meta[:, 0] = num_nodes / MAX_NODES ──
     # Identify which node slots are real vs. zero-padded.
@@ -163,6 +165,7 @@ def _parse_obs(obs: torch.Tensor) -> dict:
         bw_adj=bw_adj,
         model_flat=model_flat,
         node_mask=node_mask,
+        prev_act=prev_act,
     )
 
 
@@ -333,7 +336,8 @@ class GNNActorCritic(nn.Module):
         self.model_enc = _mlp([_MODEL_FLAT_DIM, model_hidden, model_hidden], act=nn.ReLU)
 
         # ── Shared context ──
-        ctx_in = _GLOBAL_DIM + gnn_hidden + model_hidden   # 40 + 128 + 64 = 232
+        # global (44) + gnn_emb (128) + model_emb (64) + prev_action (134) = 370
+        ctx_in = _GLOBAL_DIM + gnn_hidden + model_hidden + PREV_ACTION_DIM
         self.context_mlp = _mlp([ctx_in, context_hidden, context_hidden], act=nn.ReLU)
 
         # ── Actor: global decision heads ──
@@ -402,7 +406,9 @@ class GNNActorCritic(nn.Module):
         model_emb = self.model_enc(parsed["model_flat"])   # (B, model_hidden)
 
         # ── Shared context ──
-        ctx_in  = torch.cat([parsed["global_feats"], graph_emb, model_emb], dim=-1)
+        ctx_in  = torch.cat(
+            [parsed["global_feats"], graph_emb, model_emb, parsed["prev_act"]], dim=-1
+        )
         context = self.context_mlp(ctx_in)                 # (B, context_hidden)
 
         # ── Global decision heads ──
