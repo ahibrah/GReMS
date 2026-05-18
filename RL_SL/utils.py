@@ -75,6 +75,7 @@ def setup_logging(
     ch = logging.StreamHandler(sys.stdout)
     ch.setFormatter(fmt)
     logger.addHandler(ch)
+    logger.propagate = False
 
     # Optional file handler
     if log_file:

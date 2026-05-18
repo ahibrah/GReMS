@@ -262,6 +262,7 @@ MMPP_LOAD_HIGH_MIN   = 0.55   # ρ lower bound in HIGH state
 MMPP_LOAD_HIGH_MAX   = 0.80   # ρ upper bound in HIGH state
 COMPUTE_SLOWDOWN_MAX = 4.0    # M/M/1 slowdown cap (guards against ρ → 1)
 
+
 # ──────────────────────────────────────────────
 # Gilbert-Elliott link bandwidth model
 # ──────────────────────────────────────────────

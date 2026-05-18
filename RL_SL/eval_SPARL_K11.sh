@@ -4,7 +4,6 @@
 #SBATCH --error=/dev/null
 #SBATCH --ntasks=1
 #SBATCH --exclude=tikgpu02,tikgpu03
-#SBATCH --gres=gpu:1
 #SBATCH --mem=32G
 #SBATCH --time=8:00:00
 

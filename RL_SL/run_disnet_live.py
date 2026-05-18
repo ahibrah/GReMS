@@ -34,11 +34,8 @@ _PROJECT_ROOT = _RL_SL_DIR.parent                 # …/DiSNet/
 _KERNER_SIZE = [3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 2, 2, 2, 0, 0, 0]
 
 logger = logging.getLogger("disnet_live")
-if not logger.handlers:
-    _h = logging.StreamHandler()
-    _h.setFormatter(logging.Formatter("%(name)s %(levelname)s  %(message)s"))
-    logger.addHandler(_h)
-    logger.setLevel(logging.INFO)
+logger.setLevel(logging.WARNING)
+logger.propagate = False
 
 # ── Module names that clash between DiSNet root and RL_SL ─────────────────
 _CONFLICT_NAMES = [
