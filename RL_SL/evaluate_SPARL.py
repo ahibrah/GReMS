@@ -1128,16 +1128,19 @@ def main_sparl(
     )
 
     # ── Evaluate ───────────────────────────────────────────────────────────
-    # Each tuple: (path, run_baselines, baseline_timeout_s, max_consec_failures)
+    # Each tuple: (path, run_baselines, do_disnet, do_modnn,
+    #              baseline_timeout_s, max_consec_failures)
+    # DiSNet/MoDNN are exponential in N — skip them for large networks.
+    # EnSplit (brute-force O(1) or DDQN forward pass) runs at all sizes.
     network_results: Dict[str, Dict] = {}
 
     all_paths = (
-        [(p, True,  _BASELINE_TIMEOUT_S, 999) for p in small_paths]
-        + [(p, True, 10, 3) for p in ood_size_paths]   # short timeout + give-up
-        + [(p, True, 10, 3) for p in large_paths]   # try baselines, short timeout + give-up
+        [(p, True, True,  True,  _BASELINE_TIMEOUT_S, 999) for p in small_paths]
+        + [(p, True, False, False, _BASELINE_TIMEOUT_S, 999) for p in ood_size_paths]
+        + [(p, True, False, False, _BASELINE_TIMEOUT_S, 999) for p in large_paths]
     )
 
-    for net_path, do_baselines, bl_timeout, bl_max_fail in all_paths:
+    for net_path, do_baselines, do_disnet, do_modnn, bl_timeout, bl_max_fail in all_paths:
         net_name = net_path.stem
         try:
             node_profiles, link_profiles = generate_profiles_from_disnet_graph(
@@ -1165,8 +1168,8 @@ def main_sparl(
             warmup_steps=warmup_steps,
             frozen_warmup=frozen_warmup,
             run_baselines=do_baselines and run_baselines,
-            run_disnet=run_disnet,
-            run_modnn=run_modnn,
+            run_disnet=run_disnet and do_disnet,
+            run_modnn=run_modnn and do_modnn,
             device=device,
             baseline_timeout_s=bl_timeout,
             max_consecutive_baseline_failures=bl_max_fail,

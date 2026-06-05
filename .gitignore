@@ -24,6 +24,15 @@ RL_SL/checkpoints/**/*.pt
 # Keep learning curve CSVs inside checkpoint dirs
 !RL_SL/checkpoints/**/learning_curve.csv
 
-# Large generated outputs — not version-controlled
-RL_SL/results/
-RL_SL/plots/
+# Large generated outputs — not version-controlled (these are symlinks to network storage)
+RL_SL/results
+RL_SL/plots
+RL_SL/plots_accuracy/
+RL_SL/imagenet_val_subset/
+
+# Local accuracy evaluation scripts — not version-controlled
+RL_SL/eval_accuracy.py
+RL_SL/eval_accuracy.sh
+RL_SL/make_accuracy_table.py
+RL_SL/plot_accuracy.py
+RL_SL/download_imagenet_subset.py

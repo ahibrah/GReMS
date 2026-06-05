@@ -574,10 +574,9 @@ def plot_dynamics_paper(topo_data: dict, topo: str, net_name: str,
         ax.set_xticks(steps[::tick_step])
 
     n_nodes = rec.get("num_nodes", "?")
-    n_links = len(rec.get("edges", []))
     fig.suptitle(
         f"{TOPO_LABELS.get(topo, topo.upper())} network  "
-        f"({n_nodes} nodes, {n_links} links)",
+        f"({n_nodes} nodes)",
         fontsize=11)
     fig.tight_layout()
     _save(fig, out_dir, f"dynamics_{topo}_{net_name}_seq{seq_idx}")
@@ -658,7 +657,7 @@ def plot_adaptation_paper(topo_data: dict, topo: str, net_name: str,
     ax_hub.yaxis.set_tick_params(labelsize=8)
     ax_hub.set_title(
         f"Hub selection — {TOPO_LABELS.get(topo, topo.upper())} network  "
-        f"({n_nodes} nodes, {n_links} links, {n_seqs} sequences)")
+        f"({n_nodes} nodes, {n_seqs} sequences)")
     ax_hub.grid(False)
 
     # bottom: adaptive vs frozen SPARL only (mean ± 1σ CI)
