@@ -1,0 +1,10 @@
+# RL_SL – Requirements
+# Install:  pip install -r requirements.txt
+
+torch>=2.0.0
+gymnasium>=0.29.0
+numpy>=1.24.0
+stable-baselines3>=2.1.0    # optional: alternative PPO implementation
+pandas>=2.0.0
+matplotlib>=3.7.0
+wandb>=0.18.0
