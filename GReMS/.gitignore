@@ -1,0 +1,42 @@
+# Generated topology files
+variable_networks/
+variable_networks_ba*/
+variable_networks_rgg/
+variable_networks_ws/
+variable_networks_er/
+
+# Checkpoint directories (only Final_G, Final_G_ft and ensplit are tracked)
+checkpoints/all_networks/
+checkpoints/variable_networks_v2/
+checkpoints/variable_networks_gnn*/
+checkpoints/variable_networks_GReMS_K*/
+checkpoints/variable_networks_GReMS_smoke/
+checkpoints/variable_networks_GReMS_Final/
+checkpoints/variable_networks_GReMS_Final_[A-F]/
+checkpoints/variable_networks_GReMS_Final_[A-F]_ft/
+checkpoints/checkpoints/variable_networks_GReMS_Final/
+checkpoints/checkpoints/variable_networks_GReMS_Final_[A-F]/
+checkpoints/checkpoints/variable_networks_GReMS_Final_[A-F]_ft/
+
+# Result files
+results/
+
+# Plots output
+plots/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Logs
+logs/
+
+# Shell scripts (not submitted)
+*.sh
+
+# Non-submitted Python files
+evaluate_bw_sweep.py
+merge_*.py
+plot_*.py
+run_rl_live_hub.py
+test_w2w_latency.py
