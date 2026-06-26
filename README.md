@@ -102,7 +102,7 @@ Checkpoints are saved under `checkpoints/variable_networks_GReMS_<run-id>/`:
 
 The **final model** used for all evaluations is:
 ```
-checkpoints/variable_networks_GReMS_Final_G/grems_best.pt
+checkpoints/variable_networks_GReMS_Final_G_ft/grems_best.pt
 ```
 
 ---
@@ -111,7 +111,7 @@ checkpoints/variable_networks_GReMS_Final_G/grems_best.pt
 
 ```bash
 python evaluate_GReMS.py \
-    --model checkpoints/variable_networks_GReMS_Final_G/grems_best.pt \
+    --model checkpoints/variable_networks_GReMS_Final_G_ft/grems_best.pt \
     --topology-tag rgg \
     --num-sequences 10 \
     --num-steps 50 \
@@ -177,8 +177,9 @@ GReMS/
 ├── train_ensplit.py            # EnSplit training script
 ├── utils.py                    # Logging, seeding, JSON helpers
 ├── checkpoints/
-│   └── variable_networks_GReMS_Final_G/
-│       └── grems_best.pt       # Final trained model
+│   ├── variable_networks_GReMS_Final_G/
+│   └── variable_networks_GReMS_Final_G_ft/
+│       └── grems_best.pt       # Final trained model (used for evaluation)
 ├── variable_networks_rgg/      # RGG topology files (3–20 nodes)
 ├── variable_networks_ba*/      # BA topology files
 ├── variable_networks_ws/       # WS topology files
