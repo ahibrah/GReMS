@@ -47,6 +47,9 @@ from config import (
     CONN_PENALTY_START,
     CONN_PENALTY_END,
     CONN_PENALTY_WARMUP_STEPS,
+    ENTROPY_COEFF_END,
+    ENTROPY_DECAY_STEPS,
+    REWARD_RMS_RESUME_COUNT_CAP,
 )
 from environment import SplitEnv
 from gnn_model import build_model
@@ -263,6 +266,7 @@ def train(
     eval_interval: int = 0,
     use_bg_load: bool = True,
     large_graph_size: int = 7,
+    small_graph_size: int = 0,
     ppo_epochs: int = PPO_EPOCHS,
 ) -> nn.Module:
     """Train GReMS. Pass --variable-networks; saves best checkpoint."""
@@ -449,6 +453,9 @@ def train(
                 rollout_count = resume_step // rollout_steps
                 best_reward   = -float("inf")
                 logger.info("Step counter overridden to %d via --resume-step.", resume_step)
+                if REWARD_RMS_RESUME_COUNT_CAP > 0 and reward_rms.count > REWARD_RMS_RESUME_COUNT_CAP:
+                    logger.info("reward_rms.count capped %.0f -> %.0f", reward_rms.count, REWARD_RMS_RESUME_COUNT_CAP)
+                    reward_rms.count = REWARD_RMS_RESUME_COUNT_CAP
         else:
             ac.load_state_dict(_ckpt)
             if resume_step:
@@ -477,13 +484,16 @@ def train(
 
     # ── Topology-balanced + size-weighted sampling ──
     # Each topology family gets equal total weight; within a family, larger graphs
-    # (>= large_graph_size nodes) are upweighted 2×.
+    # (>= large_graph_size nodes) or smaller graphs (<= small_graph_size nodes,
+    # 0 = disabled) are upweighted 2×. Not meant to be used together.
     _env_weights = np.zeros(len(envs), dtype=np.float64)
     _n_topos = len(_topo_env_ranges) if variable_networks and topology_models else 1
     for _tm, (_s, _e) in (_topo_env_ranges.items() if variable_networks and topology_models
                           else [("ba", (0, len(envs)))]):
         _slice_weights = np.array(
-            [2.0 if getattr(envs[i], "num_nodes", 0) >= large_graph_size else 1.0
+            [2.0 if (getattr(envs[i], "num_nodes", 0) >= large_graph_size
+                     or (small_graph_size and getattr(envs[i], "num_nodes", 0) <= small_graph_size))
+             else 1.0
              for i in range(_s, _e)],
             dtype=np.float64,
         )
@@ -535,6 +545,11 @@ def train(
         )
         for _env in envs:
             _env.connectivity_penalty_beta = conn_beta
+
+        # ── Curriculum entropy-coefficient decay ──
+        cur_entropy_coeff = entropy_coeff + (ENTROPY_COEFF_END - entropy_coeff) * min(
+            1.0, global_step / ENTROPY_DECAY_STEPS
+        )
 
         # ── Collect rollout ──
         buffer.clear()
@@ -633,7 +648,7 @@ def train(
         losses = ppo_update(
             ac, optimizer, obs_b, act_b, logp_b, adv_b, ret_b,
             clip_eps=clip_eps,
-            entropy_coeff=entropy_coeff,
+            entropy_coeff=cur_entropy_coeff,
             batch_size=batch_size,
             epochs=ppo_epochs,
         )
@@ -666,6 +681,7 @@ def train(
                 "train/learning_rate":          cur_lr,
                 "train/best_reward":            best_reward,
                 "train/conn_penalty_beta":      conn_beta,
+                "train/entropy_coeff":          cur_entropy_coeff,
             }, step=global_step)
 
         if rollout_count % log_interval == 0 or global_step >= total_timesteps:
@@ -678,12 +694,13 @@ def train(
             logger.info(
                 "step=%-7d  rollout=%-4d │ rew=%-7.2f lat=%-8.1fms │ "
                 "grp=%.1f(%.0f%%vsplit) nodes=%.1f │ load=%.2f(%.0f%%hi) │ "
-                "pg=%.3f v=%.3f H=%.1f%s",
+                "pg=%.3f v=%.3f H=%.1f ent_c=%.4f%s",
                 global_step, rollout_count,
                 mean_rew, mean_lat,
                 mean_groups, vsplit_rate * 100, mean_dist,
                 mean_load, frac_high * 100,
                 losses["policy_loss"], losses["value_loss"], losses["entropy"],
+                cur_entropy_coeff,
                 warn_str,
             )
 
@@ -868,6 +885,9 @@ def parse_args():
     parser.add_argument("--no-bg-load", action="store_true", default=False,
                         help="Disable MMPP dynamic channels (ablation only; not recommended for GReMS).")
     parser.add_argument("--large-graph-size", type=int, default=7)
+    parser.add_argument("--small-graph-size", type=int, default=0,
+                        help="Upweight graphs with <= this many nodes 2x (0 = disabled). "
+                             "Not meant to be combined with --large-graph-size.")
     parser.add_argument("--ppo-epochs", type=int, default=PPO_EPOCHS)
     return parser.parse_args()
 
@@ -897,5 +917,6 @@ if __name__ == "__main__":
         eval_interval=args.eval_interval,
         use_bg_load=not args.no_bg_load,
         large_graph_size=args.large_graph_size,
+        small_graph_size=args.small_graph_size,
         ppo_epochs=args.ppo_epochs,
     )

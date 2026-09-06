@@ -185,8 +185,11 @@ DEFAULT_TRANS_POWERS = [1.0, 1.0, 1.0, 1.0, 1.0,
 
 MAX_NODES = 20                      # obs/action-space padded to this; single model covers 3…20 nodes
 VARIABLE_NETWORKS_DIR = PROJECT_ROOT / "variable_networks"
-# Training sizes (held-out test: 20 nodes)
-VARIABLE_TRAIN_SIZES = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+# Training sizes (held-out test: 20 nodes); override via VARIABLE_TRAIN_SIZES="4,5,...,10"
+VARIABLE_TRAIN_SIZES = [int(_n) for _n in os.environ.get(
+    "VARIABLE_TRAIN_SIZES",
+    "3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20",
+).split(",")]
 VARIABLE_TEST_SIZES  = [20]
 
 # ── DiSNet network comparison mode ──
@@ -258,11 +261,15 @@ ALPHA = 5.0             # reward = -ALPHA * log(latency_ms)
 CONNECTIVITY_PENALTY_BETA = 30.0   # penalty per disconnected hub-worker pair
 
 # Curriculum: connectivity penalty ramps linearly START→END over WARMUP_STEPS
-CONN_PENALTY_START        = 5.0        # low early: allows G=3/4 exploration
+CONN_PENALTY_START        = float(os.environ.get("CONN_PENALTY_START", "5.0"))  # low early: allows G=3/4 exploration
 CONN_PENALTY_END          = 50.0       # high late: enforces robustness at convergence
 CONN_PENALTY_WARMUP_STEPS = 500_000
 MIN_DISTINCT_NODES = 2          # hub + at least 1 worker always required
 SINGLE_NODE_PENALTY = 140.0     # keeps hub-only plans dominated over any valid split
+
+# Penalty for a weak-but-nonzero hub link (CONNECTIVITY_PENALTY_BETA only fires at bw=0)
+WEAK_LINK_BW_THRESHOLD = float(os.environ.get("WEAK_LINK_BW_THRESHOLD", "2.0"))  # MB/s
+WEAK_LINK_PENALTY_BETA = float(os.environ.get("WEAK_LINK_PENALTY_BETA", "10.0"))
 WORKER_DIVERSITY_PENALTY = 0.0   # disabled — memory penalty drives splitting
 
 # ── Memory constraint ─────────────────────────────────────────────────────
@@ -271,7 +278,7 @@ MAX_LAYERS_PER_NODE    = 7      # reference only — env uses dynamic threshold
 MEMORY_OVERLOAD_PENALTY = 200.0 # strong enough that 1 overloaded node forces higher G
 
 # Exploration bonuses
-NODE_UTIL_BONUS  = 25.0  # incentivise horizontal workers
+NODE_UTIL_BONUS  = float(os.environ.get("NODE_UTIL_BONUS", "25.0"))  # incentivise horizontal workers
 VSPLIT_BONUS     = 0.0   # disabled — memory penalty drives G≥3
 # Routing quality: 0.0 if all inter-group links BAD, 5.0 if all GOOD (low-variance signal)
 ROUTING_QUALITY_BONUS = 5.0
@@ -290,7 +297,15 @@ PPO_GAMMA = 0.99                # discount factor for multi-step MDP
 PPO_GAE_LAMBDA = 0.95           # GAE lambda for advantage estimation
 PPO_CLIP_EPS = 0.2              # clipping epsilon
 PPO_ENTROPY_COEFF = 0.06         # GNN features prevent collapse
-PPO_VALUE_COEFF = 0.5           # 1.0 caused critic oscillation; 0.5 is steadier
+
+# Entropy coeff decays --entropy-coeff -> ENTROPY_COEFF_END over ENTROPY_DECAY_STEPS
+ENTROPY_COEFF_END    = float(os.environ.get("ENTROPY_COEFF_END", "0.002"))
+ENTROPY_DECAY_STEPS  = int(os.environ.get("ENTROPY_DECAY_STEPS", "2000000"))
+PPO_VALUE_COEFF = float(os.environ.get("VALUE_COEFF", "0.5"))  # 1.0 caused critic oscillation; 0.5 is steadier
+
+# Caps reward_rms's loaded Welford count on --resume-step so new data can
+# still move it; 0 = disabled.
+REWARD_RMS_RESUME_COUNT_CAP = float(os.environ.get("REWARD_RMS_RESUME_COUNT_CAP", "0"))
 PPO_MAX_GRAD_NORM = 0.5         # gradient clipping
 PPO_EPOCHS = 4                  # update epochs per rollout
 PPO_BATCH_SIZE = 512            # larger batches → more topology diversity per GNN gradient step

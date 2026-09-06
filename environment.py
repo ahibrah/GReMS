@@ -30,10 +30,14 @@ from config import (
     MAX_NODES,
     EPISODE_LENGTH,
     ROUTING_QUALITY_BONUS,
+    WEAK_LINK_BW_THRESHOLD,
+    WEAK_LINK_PENALTY_BETA,
 )
 # Curriculum annealing defaults (overridden by train_GReMS.py via env.connectivity_penalty_beta)
 from config import CONN_PENALTY_START as _CONN_PENALTY_START
-from action_space import ActionSpec, decode_action, compute_connectivity_penalty
+from action_space import (
+    ActionSpec, decode_action, compute_connectivity_penalty, compute_weak_link_penalty,
+)
 from reward import compute_reward
 from state_encoder import encode_state, state_dim, get_path_hub_info
 from profiling import load_layer_profiles
@@ -251,7 +255,20 @@ class SplitEnv(gym.Env):
                 self._base_adjacency,
             )
 
+        # Penalty for a weak-but-nonzero direct link to the hub
+        weak_link_penalty = 0.0
+        if self.link_profiles is not None:
+            weak_link_penalty = compute_weak_link_penalty(
+                decoded["group_sizes"],
+                decoded["chunks"],
+                decoded["hub_node"],
+                decoded["assignment"],
+                np.array(self.link_profiles["bandwidth"]),
+                WEAK_LINK_BW_THRESHOLD,
+            )
+
         reward = base_reward - self.connectivity_penalty_beta * conn_penalty
+        reward -= WEAK_LINK_PENALTY_BETA * weak_link_penalty
 
         # Count nodes actually assigned to a group chunk (hub may or may not be among them)
         used_nodes: set = set()
@@ -327,6 +344,7 @@ class SplitEnv(gym.Env):
             "latency_ms": latency,
             "base_reward": base_reward,
             "conn_penalty": conn_penalty,
+            "weak_link_penalty": weak_link_penalty,
             "node_penalty": node_penalty,
             "diversity_penalty": diversity_penalty,
             "memory_penalty": memory_penalty,
@@ -374,8 +392,9 @@ class SplitEnv(gym.Env):
 
         return self._current_obs, float(reward), terminated, truncated, info
 
-    def advance_dynamics(self) -> np.ndarray:
-        """Advance MMPP/G-E chains and return updated obs; used in evaluation only (not called during training)."""
+    def advance_dynamics(self, encode_obs: bool = True) -> Optional[np.ndarray]:
+        """Advance MMPP/G-E chains and return updated obs; used in evaluation only (not called during training).
+        encode_obs=False skips observation encoding when the caller builds its own (e.g. robustness sweeps)."""
         if self._use_bg_load:
             self._load_model.advance()
             self.node_profiles = self._sample_node_profiles()
@@ -389,6 +408,10 @@ class SplitEnv(gym.Env):
         np.fill_diagonal(self._adjacency, 1.0)
 
         self._graph = self._build_nx_graph()
+
+        if not encode_obs:
+            return None
+
         self._path_nodes, self._hub_scores_norm = get_path_hub_info(
             self.node_profiles, self.link_profiles,
             graph=self._graph, src_node=self._src_node, dst_node=self._dst_node,
