@@ -62,11 +62,13 @@ Fixed 542-dim vector (topology-size invariant through zero-padding and aggregate
 reward = -ALPHA * log(latency_ms)      # ALPHA = 5.0
 ```
 
-Log-scale compresses the wide latency range (~100 ms to 100 000 ms) into a stable training signal. Shaped penalties are added for:
+Log-scale compresses the wide latency range (~100 ms to 100 000 ms) into a stable training signal. Shaped penalties/bonuses are added for:
 - **Connectivity:** penalty per disconnected hub-worker pair (curriculum-annealed 5→50 over 500k steps).
+- **Weak link:** continuous penalty (β=10.0) for a group-0 worker whose direct link to the hub is connected but below a 2.0 MB/s threshold.
 - **Single-node plan:** flat 140.0 penalty (keeps hub-only plans dominated).
-- **Memory overload:** 200.0 penalty if any node holds more than `ceil(NUM_LAYERS / sqrt(N))` layers.
-- **Routing quality bonus:** +5.0 when all inter-group links are in GOOD state.
+- **Memory overload:** penalty scaled by how far a group's layer count exceeds `NUM_LAYERS / ceil(sqrt(N))`, up to 200.0.
+- **Node-utilisation bonus:** up to +25.0, scaled by how many distinct nodes beyond the minimum required are used.
+- **Routing quality bonus:** up to +5.0, scaled by the fraction of inter-group transfers routed over GOOD-state links.
 
 ---
 
@@ -74,35 +76,43 @@ Log-scale compresses the wide latency range (~100 ms to 100 000 ms) into a stabl
 
 ```bash
 python train_GReMS.py \
-    --variable-networks ba \        # topology family: ba, ws, rgg, er, or mixed
-    --run-id Final_G \
-    --total-timesteps 6000000
+    --run-id GReMS_FINAL \
+    --variable-networks \
+    --topology-models rgg \        # topology family: ba, ws, rgg, er, or several (space-separated)
+    --timesteps 30000000 \
+    --best-model-path  checkpoints/variable_networks_GReMS_FINAL/grems_best.pt \
+    --final-model-path checkpoints/variable_networks_GReMS_FINAL/grems_final.pt
 ```
 
-Key hyperparameters (all in [config.py](config.py)):
+Key hyperparameters used for the two released checkpoints (defaults for all flags are in [config.py](config.py)):
 
-| Parameter | Value |
-|-----------|-------|
-| Algorithm | PPO with GAE (γ=0.99, λ=0.95) |
-| Learning rate | 3e-4, annealed linearly to 0 |
-| Rollout steps | 512 |
-| Batch size | 512 |
-| PPO epochs | 4 |
-| Clip ε | 0.2 |
-| Entropy coefficient | 0.06 |
-| Total timesteps | 6 000 000 |
-| Network sizes (train) | 3–20 nodes |
+| Parameter | GReMS_FINAL | GReMS_Final_Finetune |
+|-----------|-------------|-----------------------|
+| Algorithm | PPO with GAE (γ=0.99, λ=0.95) | PPO with GAE (γ=0.99, λ=0.95) |
+| Learning rate | 3e-4, annealed linearly to 0 | 3e-5, annealed linearly to 0 |
+| Rollout steps | 512 | 512 |
+| Batch size | 512 | 512 |
+| PPO epochs | 4 | 4 |
+| Clip ε | 0.2 | 0.2 |
+| Entropy coefficient | 0.02 | 0.02 |
+| Total timesteps | 30 000 000 (from scratch) | 10 000 000 (fine-tuned from `GReMS_FINAL`) |
+| Network sizes (train) | N = 4–10 | N = 4–20 (2x upweight on N=11-20 via `--large-graph-size 11`) |
 
 Rewards are normalized online with Welford's running mean/variance before GAE so the critic target is always zero-mean unit-variance regardless of MMPP/G-E channel shifts.
 
-Checkpoints are saved under `checkpoints/variable_networks_GReMS_<run-id>/`:
+Checkpoints are saved under `CHECKPOINT_DIR/<best-model-path or final-model-path>` (default `CHECKPOINT_DIR` is `checkpoints/`; passing a path that itself starts with `checkpoints/`, as above, nests it one level deeper, matching the released layout at `checkpoints/checkpoints/variable_networks_GReMS_<run-id>/`):
 - `grems_best.pt` — best checkpoint by mean validation reward
 - `grems_final.pt` — final checkpoint at end of training
 - `grems_latest.pt` — latest checkpoint (for resuming)
 
 The **final model** used for all evaluations is:
 ```
-checkpoints/variable_networks_GReMS_Final_G_ft/grems_best.pt
+checkpoints/checkpoints/variable_networks_GReMS_FINAL/grems_final.pt
+```
+
+A fine-tune extending training from N=4-10 to N=4-20 (2x upweight on N=11-20) is also provided:
+```
+checkpoints/checkpoints/variable_networks_GReMS_Final_Finetune/grems_final.pt
 ```
 
 ---
@@ -111,11 +121,11 @@ checkpoints/variable_networks_GReMS_Final_G_ft/grems_best.pt
 
 ```bash
 python evaluate_GReMS.py \
-    --model checkpoints/variable_networks_GReMS_Final_G_ft/grems_best.pt \
+    --model checkpoints/checkpoints/variable_networks_GReMS_FINAL/grems_final.pt \
     --topology-tag rgg \
     --num-sequences 10 \
     --num-steps 50 \
-    --run-id Final_G
+    --run-id GReMS_FINAL
 ```
 
 Runs `num_sequences` independent dynamic trajectories per test network. At every step, MMPP compute-load and G-E link-BW chains advance so all baselines (DiSNet, MoDNN, EnSplit) see the **same channel state** as GReMS. Results are aggregated by node size and saved to JSON.
@@ -134,10 +144,16 @@ Key flags:
 ## Variable network topologies
 
 ```bash
-python generate_variable_networks.py
+# Train networks (50 per size)
+python generate_variable_networks.py --sizes 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+    --topology-model rgg --per-size 50
+
+# Test networks (10 per size)
+python generate_variable_networks.py --sizes 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+    --topology-model rgg --per-size 10 --tag test
 ```
 
-Generates topology files (NetworkX edge lists) saved under `variable_networks_<topo>/`. Four topology families supported: Barabási-Albert (`ba`), Watts-Strogatz (`ws`), Random Geometric Graph (`rgg`), Erdős-Rényi (`er`). Training sizes: N = 3–20 nodes; 50 train + 10 test networks per size.
+Generates topology files (NetworkX edge lists) saved under `variable_networks_<topo>/`. Four topology families supported: Barabási-Albert (`ba`, default), Watts-Strogatz (`ws`), Random Geometric Graph (`rgg`), Erdős-Rényi (`er`). Bare invocation with no flags defaults to `--topology-model ba --sizes 3 4 5 6 7 8 9 10 20 --per-size 50`. The paper's dataset (N = 3–20, 50 train + 10 test networks per size) is generated with the two commands above.
 
 ---
 
@@ -176,10 +192,11 @@ GReMS/
 ├── ensplit_env.py              # EnSplit training environment
 ├── train_ensplit.py            # EnSplit training script
 ├── utils.py                    # Logging, seeding, JSON helpers
-├── checkpoints/
-│   ├── variable_networks_GReMS_Final_G/
-│   └── variable_networks_GReMS_Final_G_ft/
-│       └── grems_best.pt       # Final trained model (used for evaluation)
+├── checkpoints/checkpoints/
+│   ├── variable_networks_GReMS_FINAL/
+│   │   └── grems_final.pt      # Final trained model (used for evaluation)
+│   └── variable_networks_GReMS_Final_Finetune/
+│       └── grems_final.pt      # N=4-20 fine-tune
 ├── variable_networks_rgg/      # RGG topology files (3–20 nodes)
 ├── variable_networks_ba*/      # BA topology files
 ├── variable_networks_ws/       # WS topology files

@@ -256,8 +256,9 @@ def get_variable_network_paths(
                 continue
         if sizes is not None and n not in sizes:
             continue
-        result.append(p)
-    return result
+        result.append((n, p))
+    result.sort(key=lambda t: (t[0], t[1].stem))
+    return [p for _, p in result]
 
 
 # ──────────────────────────────────────────────────────────────────

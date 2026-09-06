@@ -8,6 +8,7 @@ saved to JSON.
 
 import argparse
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _TimeoutError
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -586,8 +587,9 @@ def main_grems(
     ood_size_paths: List[Path] = []
 
     if eval_small:
+        # Hardcoded, not VARIABLE_TRAIN_SIZES: that can overlap ood_size_paths (11-19) below
         small_paths = get_variable_network_paths(
-            networks_dir, sizes=VARIABLE_TRAIN_SIZES, split="train", tag=_file_tag
+            networks_dir, sizes=list(range(3, 11)), split="train", tag=_file_tag
         )
     if eval_ood_size:
         # split="ood_size" bypasses the train/test size filters; sizes kwarg selects n=11–19

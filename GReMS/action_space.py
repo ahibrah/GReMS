@@ -207,9 +207,11 @@ def decode_node_assignment(
     Enforces three hard constraints:
       1. Hub is first worker in group-0 for initial input distribution;
          inter-group transfers are worker-to-worker. Single-worker groups exempt.
-      2. All chunks in a group use distinct nodes.
-      3. Group-0 workers must be connected to the hub; disconnected nodes are
-         remapped to the nearest connected alternative.
+      2. All chunks in a group use distinct nodes — chunk count is capped at
+         num_nodes (or, for group 0, at the hub's direct-neighbor count
+         including itself) since there is no valid way to seat more distinct
+         workers than that many exist.
+      3. Group-0 workers must be connected to the hub.
     """
     raw = raw.reshape(max_groups, max_chunks)
 
@@ -226,6 +228,10 @@ def decode_node_assignment(
         row: List[int] = []
         used: set = set()
         n_c = chunks_per_group[g] if g < len(chunks_per_group) else 0
+        if g == 0 and connected is not None:
+            n_c = min(n_c, len(connected))
+        else:
+            n_c = min(n_c, num_nodes)
         if n_c == 0:
             assignment.append(row)
             continue
@@ -236,36 +242,19 @@ def decode_node_assignment(
             row.append(hub_node)
             used.add(hub_node)
 
+        # Group 0 workers must be hub-connected; the n_c cap above guarantees
+        # enough distinct candidates remain for every slot below.
+        candidates = connected if g == 0 and connected is not None else None
+
         for c in range(len(row), n_c):
             node_id = int(raw[g, c]) % num_nodes
 
-            # Group 0: workers must be hub-connected (hub sends them the initial input).
-            # Groups g > 0 receive activations via W2W multi-hop — no hub-connectivity needed.
-            if g == 0 and connected is not None and node_id not in connected:
-                remapped = False
-                for cn in connected:
-                    if cn not in used:
-                        node_id = cn
-                        remapped = True
-                        break
-                if not remapped:
-                    node_id = hub_node  # hub is always connected; duplicate is acceptable
-
-            # ── Distinct-node constraint ──
-            if node_id in used and len(used) < num_nodes:
-                if g == 0 and connected is not None:
-                    found = False
-                    for cn in connected:
-                        if cn not in used:
-                            node_id = cn
-                            found = True
-                            break
-                    if not found:
-                        while node_id in used and len(used) < num_nodes:
-                            node_id = (node_id + 1) % num_nodes
-                else:
-                    while node_id in used and len(used) < num_nodes:
-                        node_id = (node_id + 1) % num_nodes
+            if candidates is not None:
+                if node_id not in candidates or node_id in used:
+                    node_id = next(cn for cn in candidates if cn not in used)
+            elif node_id in used:
+                while node_id in used:
+                    node_id = (node_id + 1) % num_nodes
 
             used.add(node_id)
             row.append(node_id)
@@ -352,6 +341,34 @@ def compute_connectivity_penalty(
     for w in workers0:
         if w != hub_node and adjacency[hub_node][w] < 0.5:
             penalty += 1.0
+
+    return penalty
+
+
+def compute_weak_link_penalty(
+    group_sizes: List[int],
+    chunks: List[int],
+    hub_node: int,
+    assignment: List[List[int]],
+    bandwidth: np.ndarray,
+    threshold: float,
+) -> float:
+    """Soft penalty for a group-0 worker whose direct link to the hub is
+    connected but weak (bw>0, so compute_connectivity_penalty doesn't fire).
+    Complements that hard check with a continuous signal — 0 at/above
+    threshold, scaling toward 1 as bandwidth approaches 0."""
+    if not group_sizes or group_sizes[0] == 0 or not assignment or not assignment[0]:
+        return 0.0
+    n_c = chunks[0] if chunks else 1
+    workers0 = assignment[0][:min(n_c, len(assignment[0]))]
+
+    penalty = 0.0
+    for w in workers0:
+        if w == hub_node:
+            continue
+        bw = bandwidth[hub_node][w]
+        if 0.0 < bw < threshold:
+            penalty += (threshold - bw) / threshold
 
     return penalty
 
