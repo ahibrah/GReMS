@@ -1,38 +1,25 @@
-Split_Learning_linux/
+# Extracted topologies (the archives in data/networks/ are tracked)
+/variable_networks/
+/variable_networks_*/
+
+# Run outputs
+/results
+/results/
+/plots
+/plots/
+/logs/
+*.log
+
+# Checkpoints of your own runs (the released ones are tracked)
+checkpoints/checkpoints/*
+!checkpoints/checkpoints/variable_networks_GReMS_FINAL/
+!checkpoints/checkpoints/variable_networks_GReMS_Final_Finetune/
+
+# Python
 __pycache__/
 *.pyc
-*.pyo
-.DS_Store
-.vscode/
-*.egg-info/
-dist/
-build/
-*.pth
+.venv/
 
-# Logs
-*.log
-*.err
-*.out
-logs/
-
-# Experiment tracking
+# Docs build output
+site/
 wandb/
-
-# Checkpoint model weights — large binaries, not version-controlled
-RL_SL/checkpoints/**/*.pt
-
-# Keep learning curve CSVs inside checkpoint dirs
-!RL_SL/checkpoints/**/learning_curve.csv
-
-# Large generated outputs — not version-controlled (these are symlinks to network storage)
-RL_SL/results
-RL_SL/plots
-RL_SL/plots_accuracy/
-RL_SL/imagenet_val_subset/
-
-# Local accuracy evaluation scripts — not version-controlled
-RL_SL/eval_accuracy.py
-RL_SL/eval_accuracy.sh
-RL_SL/make_accuracy_table.py
-RL_SL/plot_accuracy.py
-RL_SL/download_imagenet_subset.py
