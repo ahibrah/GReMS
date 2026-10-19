@@ -1,7 +1,7 @@
 site_name: GReMS
 site_description: Graph-Reinforced Neural Micro-Splitting over Dynamic Heterogeneous IoT Networks
-# site_url: https://<org>.github.io/<repo>/      (set once the repository is public)
-# repo_url: https://github.com/<org>/<repo>
+site_url: https://ahibrah.github.io/RL_Split_Learning/
+repo_url: https://github.com/ahibrah/RL_Split_Learning
 
 theme:
   name: material
