@@ -23,7 +23,6 @@ logger = setup_logging("profiling")
 # Project paths
 # ═══════════════════════════════════════════════════
 _GREMS_DIR = Path(__file__).resolve().parent
-_PROJECT_ROOT = _GREMS_DIR.parent
 
 
 # ═══════════════════════════════════════════════════

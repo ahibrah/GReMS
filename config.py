@@ -192,9 +192,9 @@ VARIABLE_TRAIN_SIZES = [int(_n) for _n in os.environ.get(
 ).split(",")]
 VARIABLE_TEST_SIZES  = [20]
 
-# ── DiSNet network comparison mode ──
-# Paths to all 4 DiSNet NetworkX graphs for direct comparison.
-DISNET_NETWORKS_DIR = PROJECT_ROOT.parent / "networks"
+# ── DiSNet network comparison mode (legacy, not used by training or evaluation) ──
+# The 4 original DiSNet testbed graphs; only needed if you copy them to data/disnet_networks/.
+DISNET_NETWORKS_DIR = DATA_DIR / "disnet_networks"
 DISNET_GRAPH_PATHS = [
     DISNET_NETWORKS_DIR / f"network{i}.txt" for i in range(4)
 ]
@@ -236,12 +236,12 @@ COMPUTE_SLOWDOWN_MAX = 4.0    # M/M/1 slowdown cap (guards against ρ → 1)
 # ──────────────────────────────────────────────
 # Gilbert-Elliott link bandwidth model — see network_dynamics.py for model details
 # ──────────────────────────────────────────────
-GE_TRANS_GB           = float(os.environ.get("GE_TRANS_GB",           "0.10"))
+GE_TRANS_GB           = float(os.environ.get("GE_TRANS_GB",           "0.15"))
 GE_TRANS_BG           = float(os.environ.get("GE_TRANS_BG",           "0.40"))
 GE_BW_GOOD_FACTOR_MIN = float(os.environ.get("GE_BW_GOOD_FACTOR_MIN", "0.80"))
 GE_BW_GOOD_FACTOR_MAX = float(os.environ.get("GE_BW_GOOD_FACTOR_MAX", "1.00"))
-GE_BW_BAD_FACTOR_MIN  = float(os.environ.get("GE_BW_BAD_FACTOR_MIN",  "0.30"))
-GE_BW_BAD_FACTOR_MAX  = float(os.environ.get("GE_BW_BAD_FACTOR_MAX",  "0.50"))
+GE_BW_BAD_FACTOR_MIN  = float(os.environ.get("GE_BW_BAD_FACTOR_MIN",  "0.15"))
+GE_BW_BAD_FACTOR_MAX  = float(os.environ.get("GE_BW_BAD_FACTOR_MAX",  "0.25"))
 
 # ──────────────────────────────────────────────
 # MDP episode length
@@ -278,7 +278,7 @@ MAX_LAYERS_PER_NODE    = 7      # reference only — env uses dynamic threshold
 MEMORY_OVERLOAD_PENALTY = 200.0 # strong enough that 1 overloaded node forces higher G
 
 # Exploration bonuses
-NODE_UTIL_BONUS  = float(os.environ.get("NODE_UTIL_BONUS", "25.0"))  # incentivise horizontal workers
+NODE_UTIL_BONUS  = float(os.environ.get("NODE_UTIL_BONUS", "0.0"))  # disabled in the released models (was 25.0 early in development)
 VSPLIT_BONUS     = 0.0   # disabled — memory penalty drives G≥3
 # Routing quality: 0.0 if all inter-group links BAD, 5.0 if all GOOD (low-variance signal)
 ROUTING_QUALITY_BONUS = 5.0

@@ -23,7 +23,7 @@ from config import (
 
 # ── Project paths ──────────────────────────────────────────────────────────────────
 _GREMS_DIR    = Path(__file__).resolve().parent   # …/DiSNet/GReMS/
-_PROJECT_ROOT = _GREMS_DIR.parent                 # …/DiSNet/
+_PROJECT_ROOT = _GREMS_DIR / "third_party" / "disnet"   # vendored DiSNet sources
 
 # Kernel size per VGG-16 layer: 3=conv3×3, 2=maxpool2×2, 0=FC
 _KERNER_SIZE = [3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 2, 2, 2, 0, 0, 0]

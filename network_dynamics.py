@@ -9,8 +9,8 @@ ComputeLoadModel — two-state MMPP per node:
   P(LOW→HIGH)=0.05  P(HIGH→LOW)=0.20  steady-state P(HIGH)≈0.20
 
 LinkBWModel — two-state Gilbert-Elliott per link:
-  GOOD (factor ≈ 0.80–1.00 × base)  BAD (factor ≈ 0.10–0.35 × base)
-  P(GOOD→BAD)=0.10  P(BAD→GOOD)=0.40  steady-state P(BAD)=0.20
+  GOOD (factor ≈ 0.80–1.00 × base)  BAD (factor ≈ 0.15–0.25 × base)
+  P(GOOD→BAD)=0.15  P(BAD→GOOD)=0.40  steady-state P(BAD)≈0.27
   effective_bw(i,j) = base_bw(i,j) × factor(i,j)
 """
 

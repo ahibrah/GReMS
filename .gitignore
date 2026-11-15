@@ -1,4 +1,4 @@
-# Generated topology files
+# Generated / extracted topology files (the archives in data/networks/ ARE tracked)
 variable_networks/
 variable_networks_ba*/
 variable_networks_rgg/
@@ -17,9 +17,11 @@ checkpoints/checkpoints/*
 !checkpoints/checkpoints/variable_networks_GReMS_Final_Finetune/
 
 # Result files
+results
 results/
 
 # Plots output
+plots
 plots/
 
 # Python cache
@@ -29,8 +31,8 @@ __pycache__/
 # Logs
 logs/
 
-# Shell scripts (not submitted)
-*.sh
+# Development SLURM job scripts (not submitted). The portable scripts live in scripts/.
+/*.sh
 
 # Non-submitted Python files
 evaluate_bw_sweep.py
@@ -38,3 +40,14 @@ merge_*.py
 plot_*.py
 run_rl_live_hub.py
 test_w2w_latency.py
+
+# Documentation build output
+site/
+
+# Keep the files needed for reproduction
+!data/
+!data/baselines.json
+!data/offline_profiles/
+!data/offline_profiles/layer_profiles.json
+!data/networks/
+!data/networks/*.tar.gz
